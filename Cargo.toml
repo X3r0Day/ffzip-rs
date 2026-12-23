@@ -1,7 +1,10 @@
 [package]
-name = "ffzip"
+name = "ffzip-rs"
 version = "0.1.0"
 edition = "2024"
+description = "Parallel ZIP compression and extraction"
+repository = "https://github.com/X3r0Day/ffzip-rs"
+documentation = "https://x3r0day.github.io/ffzip-rs/"
 
 [dependencies]
 flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
