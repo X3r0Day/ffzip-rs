@@ -1,6 +1,6 @@
 # ffzip-rs compression benchmark
 
-Generated: Unix time 1798231153
+Generated: Unix time 1798570057
 
 Command: `cargo test --release --test benchmark -- --ignored --nocapture`
 
@@ -8,9 +8,9 @@ Environment: linux x86_64, 16 logical CPUs, compression level 6, 1 warm-up run a
 
 ## Dataset
 
-Fixture root: `tests/benchmark-data`: 10 files, 9 directories, 21310 bytes (20.8 KiB) uncompressed.
+Fixture root: `tests/benchmark-data`: 9 files, 8 directories, 17019 bytes (16.6 KiB) uncompressed.
 
-Benchmark corpus: committed fixture tree plus 2 files at 4 MiB each for each of text, mixed, and deterministic pseudo-random data staged in a temporary directory: 16 files, 14 directories, 25187134 bytes (24.0 MiB) uncompressed.
+Benchmark corpus: committed fixture tree plus 2 files at 4 MiB each for each of text, mixed, and deterministic pseudo-random data staged in a temporary directory: 15 files, 13 directories, 25182843 bytes (24.0 MiB) uncompressed.
 
 | Fixture path | Kind | Bytes |
 |---|---:|---:|
@@ -26,8 +26,6 @@ Benchmark corpus: committed fixture tree plus 2 files at 4 MiB each for each of 
 | `tests/benchmark-data/docs/guides/nested.md` | file | 648 |
 | `tests/benchmark-data/empty/` | directory | - |
 | `tests/benchmark-data/empty/.gitkeep` | file | 0 |
-| `tests/benchmark-data/logs/` | directory | - |
-| `tests/benchmark-data/logs/app.log` | file | 4291 |
 | `tests/benchmark-data/src/` | directory | - |
 | `tests/benchmark-data/src/lib.rs` | file | 1572 |
 | `tests/benchmark-data/src/main.rs` | file | 3602 |
@@ -40,11 +38,11 @@ All archive sizes include ZIP headers and central-directory metadata. ffzip-rs u
 
 | Compressor | Version | Workers | Archive bytes | Ratio | Median ms | Min-max ms | MiB/s | Size vs best | Time vs fastest |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| ffzip-rs | 0.1.0 | 1 | 10235872 | 40.6% | 72.17 | 64.36-78.76 | 332.8 | +113439 B | 1.68x |
-| ffzip-rs | 0.1.0 | 16 | 10235872 | 40.6% | 43.03 | 37.02-49.89 | 558.2 | +113439 B | fastest |
-| 7z | 7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06 | auto | 10131306 | 40.2% | 691.34 | 649.56-708.03 | 34.7 | +8873 B | 16.07x |
-| zip | This is Zip 3.0 (July 5th 2008), by Info-ZIP. | 1 | 10122433 | 40.2% | 311.70 | 300.17-355.07 | 77.1 | best | 7.24x |
-| zlib-rs (flate2) | flate2 1.1.11 (zlib-rs 0.6.9) | 1 | 10366590 | 41.2% | 206.40 | 205.27-206.97 | 116.4 | +244157 B | 4.80x |
+| ffzip-rs | 0.1.0 | 1 | 10181630 | 40.4% | 55.86 | 52.23-58.98 | 430.0 | +57052 B | 1.66x |
+| ffzip-rs | 0.1.0 | 16 | 10181630 | 40.4% | 33.57 | 31.92-38.38 | 715.4 | +57052 B | fastest |
+| 7z | 7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06 | auto | 10124578 | 40.2% | 461.33 | 430.25-495.75 | 52.1 | best | 13.74x |
+| zip | This is Zip 3.0 (July 5th 2008), by Info-ZIP. | 1 | 10134812 | 40.2% | 284.67 | 275.93-293.41 | 84.4 | +10234 B | 8.48x |
+| zlib-rs (flate2) | flate2 1.1.11 (zlib-rs 0.6.9) | 1 | 10234984 | 40.6% | 189.41 | 187.94-191.53 | 126.8 | +110406 B | 5.64x |
 
 ## Notes
 

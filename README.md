@@ -596,19 +596,20 @@ verification, and reproduction details.
 
 ### Fixture-tree benchmark
 
-The legacy benchmark measures level 6 on a 24.0 MiB corpus (25,187,134 bytes,
-16 files, 14 directories) staged from the committed fixture tree plus two 4 MiB
-files each for text, mixed and deterministic pseudo-random data. Environment:
-Linux x86-64, 16 logical CPUs, 1 warm-up run and 5 measured runs (median). Archive
-sizes include ZIP headers and central-directory metadata.
+The legacy benchmark measures level 6 on a 24.0 MiB corpus (25,182,843 bytes,
+15 files, 13 directories) staged from the committed fixture tree (9 files,
+8 directories, 17,019 bytes) plus two 4 MiB files each for text, mixed and
+deterministic pseudo-random data. Environment: Linux x86-64, 16 logical CPUs,
+1 warm-up run and 5 measured runs (median); run on 2026-12-29 (UTC). Archive sizes
+include ZIP headers and central-directory metadata.
 
 | Compressor | Version | Workers | Archive bytes | Ratio | Median ms | Min–max ms | MiB/s | Size vs best | Time vs fastest |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| ffzip-rs | 0.1.0 | 1 | 10,235,872 | 40.6% | 72.17 | 64.36–78.76 | 332.8 | +113,439 B | 1.68× |
-| ffzip-rs | 0.1.0 | 16 | 10,235,872 | 40.6% | 43.03 | 37.02–49.89 | 558.2 | +113,439 B | fastest |
-| 7z | 7-Zip 26.06 (x64), 2026-11-06 | auto | 10,131,306 | 40.2% | 691.34 | 649.56–708.03 | 34.7 | +8,873 B | 16.07× |
-| zip | Info-ZIP 3.0 (July 5th 2008) | 1 | 10,122,433 | 40.2% | 311.70 | 300.17–355.07 | 77.1 | best | 7.24× |
-| zlib-rs (flate2) | flate2 1.1.11 (zlib-rs 0.6.9) | 1 | 10,366,590 | 41.2% | 206.40 | 205.27–206.97 | 116.4 | +244,157 B | 4.80× |
+| ffzip-rs | 0.1.0 | 1 | 10,181,630 | 40.4% | 55.86 | 52.23–58.98 | 430.0 | +57,052 B | 1.66× |
+| ffzip-rs | 0.1.0 | 16 | 10,181,630 | 40.4% | 33.57 | 31.92–38.38 | 715.4 | +57,052 B | fastest |
+| 7z | 7-Zip 26.06 (x64), 2026-11-06 | auto | 10,124,578 | 40.2% | 461.33 | 430.25–495.75 | 52.1 | best | 13.74× |
+| zip | Info-ZIP 3.0 (July 5th 2008) | 1 | 10,134,812 | 40.2% | 284.67 | 275.93–293.41 | 84.4 | +10,234 B | 8.48× |
+| zlib-rs (flate2) | flate2 1.1.11 (zlib-rs 0.6.9) | 1 | 10,234,984 | 40.6% | 189.41 | 187.94–191.53 | 126.8 | +110,406 B | 5.64× |
 
 The zlib-rs row writes an equivalent ZIP container in the test using `flate2` with
 the `zlib-rs` backend; it is not a native zlib-rs ZIP writer. 7-Zip and Info-ZIP
