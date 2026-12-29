@@ -1,8 +1,14 @@
 //! Compression architecture and archive I/O.
 //!
 //! The raw DEFLATE API and ZIP writer share one encoder. Both use independent
-//! 1 MiB input chunks. The raw API can add zlib or gzip framing, while ZIP
-//! handles metadata, chunk indexes, and CRCs separately.
+//! input chunks of up to 1 MiB. The raw API can add zlib or gzip framing, while
+//! ZIP handles metadata, chunk indexes, and CRCs separately.
+//!
+//! Reader-based compression and writer-based compression without explicit
+//! flushes use the same 1 MiB boundaries. Flushing an encoder writer emits
+//! pending input as a byte-aligned non-final fragment and flushes the output
+//! writer. Empty flushes emit no blocks. Matching history starts anew at each
+//! fragment, so frequent flushes may reduce compression ratio.
 //!
 //! # Entry list before bytes
 //!
@@ -33,8 +39,8 @@
 //!   written in the original entry order.
 //! - Larger files are split into 1 MiB chunks. Chunks are read at known offsets,
 //!   queued to the bounded worker pool, and written back through a reorder
-//!   buffer. Each non-final chunk ends with a DEFLATE sync-flush boundary and the
-//!   last chunk carries the final block.
+//!   buffer. Non-final fragments end on a byte boundary; only the last chunk
+//!   carries the final block.
 //!
 //! If a member's compressed output is not smaller than the original, the writer
 //! rewinds to the data start, copies the raw bytes instead, truncates the file
@@ -48,11 +54,11 @@
 //! chunks without clearing all lookup tables for every input.
 //!
 //! At level 9, large chunks may use specialized parsers selected by samples
-//! of their byte distribution. The compact and tiled matching paths reduce
-//! chain-traversal work; the learned-record and wide matchers handle
-//! repetitive structured data. Candidate matches must still be representable
-//! as standard DEFLATE length/distance tokens. The decoder does not require
-//! content-type hints or proprietary transforms.
+//! of their byte distribution. The tiled single-chain path reduces chain
+//! traversal; the learned-record and wide-six matchers handle repetitive
+//! structured data. Candidate matches must still be representable as standard
+//! DEFLATE length/distance tokens. The decoder does not require content-type
+//! hints or proprietary transforms.
 //!
 //! A periodic strategy handles short repeating sequences, and high-entropy
 //! regions can bypass probing and use stored blocks. A backward coalescing
@@ -75,27 +81,27 @@
 //!
 //! # The chunk index in the local header
 //!
-//! A file larger than 1 MiB stores one local header followed by a normal DEFLATE
-//! stream, but the stream is built from independently compressed chunks. The
-//! local header carries a private extra field (id `0xCAFE`, magic `0x5A465A31`)
-//! with the chunk size, chunk count, and one compressed length per chunk. The
-//! header is written with placeholder sizes, then rewritten after all chunks
-//! have been written. ZIP64 extra fields are added when 32-bit sizes or offsets
-//! are not enough.
+//! A DEFLATE member larger than 1 MiB stores one local header followed by a
+//! normal DEFLATE stream built from independently compressed chunks. When the
+//! chunk table fits, the local header carries a private extra field (id `0xCAFE`,
+//! magic `0x5A465A31`) with the chunk size, chunk count, and one compressed
+//! length per chunk. The header is written with placeholder sizes, then
+//! rewritten after all chunks have been written. ZIP64 extra fields are added
+//! when 32-bit sizes or offsets are not enough.
 //!
 //! Standard readers ignore the unknown extra field and inflate the concatenated
-//! stream. ffzip-rs reads the table to hand each compressed chunk to a worker in
-//! parallel, then checks every inflated chunk length and the member's total size
-//! and CRC.
+//! stream. For DEFLATE members with a valid table, ffzip-rs hands each compressed
+//! chunk to a worker in parallel, then checks every inflated chunk length and
+//! the member's total size and CRC. Other members use ordinary extraction.
 //!
 //! # Buffers, queues, and extraction
 //!
 //! The worker pool uses bounded synchronous channels for work and results.
-//! Workers pull jobs through a shared receiver, create their encoder or
-//! direct zlib-rs inflater on first use, and return their input buffer to a free list so
-//! buffer allocation stays bounded by the in-flight window (worker count plus
-//! two). A reorder buffer holds out-of-order results until the writer asks for
-//! the next index.
+//! Workers pull jobs through a shared receiver, create their encoder or direct
+//! zlib-rs inflater on first use, and return their input buffer to a free list
+//! so buffer allocation stays bounded by the in-flight window (worker count
+//! plus two). A reorder buffer holds out-of-order results until the writer asks
+//! for the next index.
 //!
 //! Extraction first validates the central directory and end-of-archive records,
 //! including the ZIP64 locator and record when present. Entry names are checked

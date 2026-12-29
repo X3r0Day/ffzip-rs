@@ -51,9 +51,9 @@ fn main() -> Result<(), ffzip_rs::deflate::Error> {
 Levels range from 0 (stored blocks) to 9. `CompressionLevel::new(n)` validates
 a numeric level. The default level is 6.
 
-The output limit in `decompress` is mandatory. It bounds the decoded size and
-prevents unbounded output allocation. The function accepts exactly one stream
-and rejects truncation and trailing data.
+The output limit in `decompress` is mandatory. It bounds the number of decoded
+bytes. The function accepts exactly one stream and rejects truncation and
+trailing data.
 
 ## Reuse the compressor
 
@@ -77,9 +77,9 @@ between simultaneous calls.
 ## Reader and writer APIs
 
 `compress_reader` reads arbitrary-sized input into 1 MiB chunks, using one
-byte of lookahead to identify the last chunk. It writes compressed fragments
-as soon as they are complete. Both the reader and writer can be files, memory
-buffers or other implementations of the standard I/O traits.
+byte of lookahead to identify the last chunk before writing each fragment.
+Both the reader and writer can be files, memory buffers or other
+implementations of the standard I/O traits.
 
 ```rust,no_run
 use std::fs::File;
@@ -127,15 +127,28 @@ function provides bounded buffers and an explicit output limit.
 
 ### Streaming semantics
 
-FFZIP resets the compression dictionary at each 1 MiB boundary. It therefore
-provides bounded-memory bulk streaming and independent chunk compression, not
-an arbitrary-incremental zlib-compatible compression state machine.
-`EncoderWriter::flush()` flushes the underlying writer; it does not emit a
-partial pending chunk. `finish()` writes the remaining chunk and the trailer.
+Without explicit flushes, FFZIP compresses independent 1 MiB chunks and
+resets the matching history at each boundary. Both `compress_reader` and
+ordinary `EncoderWriter` writes followed by `finish()` preserve these
+boundaries regardless of input read or write sizes.
+
+`EncoderWriter::flush()` emits pending input as a non-final DEFLATE fragment,
+then flushes the underlying writer. The pending bytes are available to an
+incremental decoder without waiting for more input. An empty or repeated
+flush adds no DEFLATE blocks. Each emitted fragment resets matching history,
+so frequent flushes may reduce the compression ratio. Without an explicit
+flush, even a full chunk is held until another input byte or `finish()`
+establishes whether it is final. `finish()` writes the final block and trailer.
+
+This is bounded-memory streaming with independent matching windows, not
+zlib's persistent compression state across flushes.
 
 The decoder is incremental and can read ordinary DEFLATE streams whose
 backreferences cross block boundaries. Preset dictionaries and concatenated gzip
 members are not supported by the convenience decoding API.
+`decompress_reader` checks for EOF after the stream trailer. For a framed
+message on a long-lived connection, bound the reader with `Read::take` or use
+`Decompressor::decode` and retain unused input.
 
 ## ZIP archives
 
@@ -152,18 +165,24 @@ fn main() -> Result<(), ffzip_rs::Error> {
 The arguments are archive path, input paths, worker count and compression
 level for creation; archive path, output directory and worker count for
 extraction. A worker count of zero behaves as one. Level 0 stores files.
+Creation truncates an existing destination archive; a later failure can leave
+a partial archive.
 
-Large archive members are split into independent 1 MiB chunks. A local-header
-extra field (`0xCAFE`) stores their compressed lengths for parallel extraction.
-Other ZIP readers ignore the extra field and read the member as a standard
-DEFLATE stream. Small files are batched independently, and archive order does
-not depend on worker completion order.
+Large archive members are split into independent 1 MiB chunks. For compressed
+members whose chunk table fits the local extra field, field `0xCAFE` stores
+their compressed lengths for parallel extraction. Other ZIP readers ignore
+this field and read the member as a standard DEFLATE stream. Stored members
+and entries without a valid chunk table do not use indexed per-chunk
+extraction. Small files are batched independently, and archive order does not
+depend on worker completion order.
 
 Store (method 0), DEFLATE (method 8) and ZIP64 are supported. Encrypted and
 multi-disk archives are not supported. Extraction validates paths, rejects
 symlinks, and stages each file until its size and CRC-32 have been checked.
 
 ## Benchmark
+
+### Compression vs. zlib-rs
 
 Level 9, single worker, Silesia corpus (12 files, 211,938,580 bytes).
 Both compressors used independent 1 MiB chunks. Throughput is derived from
@@ -177,6 +196,36 @@ the sum of the median end-to-end ZIP times per file across four paired runs.
 On this workload, FFZIP measured 61.1% higher throughput and a 0.72% smaller
 payload. The result is for ZIP compression, not streaming flush latency or
 all possible inputs. The reference's I/O pipeline differs from FFZIP's.
+
+### Library API validation
+
+The library API was tested against the optimized ZIP implementation above.
+All 12 Silesia files produced byte-identical ZIP archives and raw DEFLATE
+payloads totaling 67,263,881 bytes. This validates compression size without
+explicit flushes.
+
+Separately linked release-mode consumers were timed on one CPU, at level 9,
+with four rounds and rotated run order. Times are sums of per-file medians.
+
+| Consumer | Wall time |
+|---|---:|
+| ZIP API before the library changes | 7.057 s |
+| ZIP API after the library changes | 7.109 s |
+| Raw DEFLATE reader, without the `zip` feature | 7.206 s |
+
+The new ZIP API measured 0.74% lower aggregate throughput. Full-corpus rounds
+ranged from 2.5% slower to 4.6% faster; the geometric mean of paired per-file
+throughput ratios was 0.83% higher. No clear systematic change was observed,
+but these measurements do not establish exact performance parity. Raw DEFLATE
+uses a different I/O path and is not a like-for-like ZIP comparison.
+
+An earlier test with both library versions linked into one executable showed
+roughly 10% lower throughput. That test could not isolate run-order and linked
+code-layout effects; the separate consumer test controls those differences
+more directly.
+
+See [library validation](tests/library-validation.md) for per-file results,
+verification and reproduction instructions.
 
 The earlier fixture-tree benchmark remains in
 [tests/benchmark-report.md](tests/benchmark-report.md). To run it:

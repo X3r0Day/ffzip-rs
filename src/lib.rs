@@ -76,7 +76,8 @@ impl std::error::Error for Error {}
 ///
 /// `threads` may be 0, which behaves like 1. `level` must be in `0..=9`; level 0
 /// stores entries without compression. An existing archive at `archive` is
-/// replaced on success.
+/// truncated before member processing; an I/O or compression error can leave
+/// a partial archive.
 ///
 /// # Errors
 ///
