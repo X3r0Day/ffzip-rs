@@ -1,7 +1,8 @@
-//! ZIP has been around since the 1980s; the interesting part in ffzip-rs is
-//! deciding what can be done independently and how to put the pieces back in a
-//! form every ZIP reader understands. This page follows that path from input
-//! paths to extracted files.
+//! Compression architecture and archive I/O.
+//!
+//! The raw DEFLATE API and ZIP writer share one encoder. Both use independent
+//! 1 MiB input chunks. The raw API can add zlib or gzip framing, while ZIP
+//! handles metadata, chunk indexes, and CRCs separately.
 //!
 //! # Entry list before bytes
 //!
@@ -39,47 +40,32 @@
 //! rewinds to the data start, copies the raw bytes instead, truncates the file
 //! at the stored end, and rewrites the local header with method 0.
 //!
-//! # Match tables with a generation number
+//! # Match discovery
 //!
-//! The DEFLATE encoder is a 32 KiB-window matcher with several lookup
-//! structures: a 65,536-entry four-byte hash head table, a chain of previous
-//! positions (indexed by position modulo 65,536), a 65,536-entry eight-byte hash
-//! table for long candidates, and a 32,768-entry table holding two recent
-//! occurrences of each three-byte prefix.
+//! The encoder uses a 32 KiB DEFLATE window and bounded hash-chain searches.
+//! The general matcher tracks four-byte prefixes, long-match candidates and
+//! recent short matches. Generation tags distinguish positions from previous
+//! chunks without clearing all lookup tables for every input.
 //!
-//! Starting a new file or chunk used to mean clearing those tables. Now every
-//! stored position packs a 12-bit generation number above the 20-bit position.
-//! Resetting increments the generation; entries whose generation does not match
-//! the current one become `NONE` without a branch (the comparison produces a mask
-//! that is either all ones or all zeroes). The generation wraps after 4,095 files
-//! or chunks, at which point the tables are cleared once and the counter starts
-//! again at 1. Tables start at zero, so generation 0 is always stale.
+//! At level 9, large chunks may use specialized parsers selected by samples
+//! of their byte distribution. The compact and tiled matching paths reduce
+//! chain-traversal work; the learned-record and wide matchers handle
+//! repetitive structured data. Candidate matches must still be representable
+//! as standard DEFLATE length/distance tokens. The decoder does not require
+//! content-type hints or proprietary transforms.
 //!
-//! Levels 1 through 9 adjust chain depth, the point where a match is considered
-//! good enough, lazy-lookahead depth, maximum lazy length, and maximum match
-//! length. The encoder probes the hash chain, the long candidate when it differs
-//! from the head, and up to two recent three-byte candidates. On a mismatch
-//! streak of 64 bytes, content-driven strategy modules take over. A periodic
-//! strategy recognizes local runs that repeat with a period of 1 to 4 bytes
-//! for at least 256 bytes and emits seed literals plus match tokens. A stored
-//! strategy samples 256-byte windows for high byte diversity; runs of at least
-//! 1 KiB bypass match probing and become raw stored ranges, while shorter
-//! high-entropy runs still skip probing and stay literal. The mixed block
-//! encoder aligns stored blocks between planned coded runs and keeps the mixed
-//! stream only when its exact bit cost beats the all-coded baseline. Inputs of
-//! at least 16 KiB that repeat with a period of 1 to 4 bytes take a separate
-//! periodic encoder that builds one compact tree.
+//! A periodic strategy handles short repeating sequences, and high-entropy
+//! regions can bypass probing and use stored blocks. A backward coalescing
+//! pass may adjust literal/match boundaries without another chain search.
 //!
 //! # Exact-cost block planning
 //!
-//! Matches and literals become a token stream. Rather than emitting one dynamic
-//! block blindly, the planner builds a balanced tree of frequency histograms for
-//! token ranges larger than 32,768 tokens, counts each token once at the leaves,
-//! and computes both dynamic and fixed Huffman costs at every node. A split is
-//! kept only when the exact coded cost of its children is lower than one block
-//! covering the whole range, including tree headers, run-length encoded code
-//! lengths, and match extra bits. The final winner is compared with stored
-//! blocks too.
+//! The token stream is divided into candidate ranges. The planner computes
+//! coded costs from symbol frequencies, including code lengths, dynamic tree
+//! headers, length/distance extra bits and block overhead. Large ranges use
+//! observed distribution changes and exact cost comparisons when choosing
+//! boundaries and merging adjacent ranges. Fixed and dynamic Huffman blocks
+//! compete with stored blocks; mixed ranges account for alignment costs.
 //!
 //! Code lengths are limited with a compact length-limited builder. The emitter
 //! writes canonical codes, run-length encoded trees, and combines length,
@@ -106,7 +92,7 @@
 //!
 //! The worker pool uses bounded synchronous channels for work and results.
 //! Workers pull jobs through a shared receiver, create their encoder or
-//! decompressor on first use, and return their input buffer to a free list so
+//! direct zlib-rs inflater on first use, and return their input buffer to a free list so
 //! buffer allocation stays bounded by the in-flight window (worker count plus
 //! two). A reorder buffer holds out-of-order results until the writer asks for
 //! the next index.

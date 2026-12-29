@@ -1,139 +1,203 @@
-<div align="center">
-
 # ffzip-rs
 
-[![Documentation](https://github.com/X3r0Day/ffzip-rs/actions/workflows/pages.yml/badge.svg?branch=master)](https://github.com/X3r0Day/ffzip-rs/actions/workflows/pages.yml)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg?style=flat-square)](LICENSE)
+A Rust library for DEFLATE compression, zlib and gzip streams, and ZIP archives.
 
-A Rust ZIP library for two workloads that are usually awkward: multi-megabyte
-files and directories made of hundreds of tiny ones.
+The compressor uses FFZIP's own encoder. Decompression uses zlib-rs directly.
+Applications can use the crate without a flate2 wrapper.
 
-</div>
+## Installation
 
-Large members are split into independent 1 MiB chunks and compressed by a worker
-pool. Small members use reusable per-worker encoders, with a bounded parallel
-batch path when there are enough threads and the folder is not huge. Either way
-the output is an ordinary ZIP archive, written in input order so worker count
-does not change a single byte.
+Add the local checkout to Cargo.toml:
 
-The public surface is two functions, `compress` and `extract`. A command-line
-tool built on this crate lives in
-[ffzip-tools](https://github.com/X3r0Day/ffzip-tools).
-
-## Three paths through one archive
-
-| Input | Condition | Compression path |
-|---|---|---|
-| Stored member | Level 0, empty file, or compressed data not smaller than raw | Bytes copied straight through; CRC-32 calculated while copying |
-| Tiny batch | File size <= 1 MiB | Serial run or bounded parallel batch: up to 32 MiB input, at most 32 scoped workers, one reusable `Encoder` per worker |
-| Chunked member | File size > 1 MiB | Split into 1 MiB chunks, pushed through the worker pool, reordered before writing; chunk sizes are recorded in a local-header extra field |
-
-Each chunk and each tiny file starts with a fresh logical matcher. Resetting is a
-generation-counter bump rather than a table clear: lookup entries carry a 12-bit
-generation tag and stale entries read as missing. Directory discovery sorts
-children before recursion, and worker results pass through a reorder buffer, so
-the same input list and level always produce the same archive.
-
-## Get started
-
-```sh
-cargo add --git https://github.com/X3r0Day/ffzip-rs
+```toml
+[dependencies]
+ffzip-rs = { path = "../ffzip-rs" }
 ```
 
-```rust
-fn main() -> Result<(), ffzip_rs::Error> {
-    // archive, inputs, workers, level
-    ffzip_rs::compress("backup.zip", &["notes.txt", "photos"], 4, 6)?;
+The default features include the ZIP archive API. For raw DEFLATE, zlib and
+gzip without ZIP file handling:
 
-    // archive, output directory, workers
+```toml
+[dependencies]
+ffzip-rs = { path = "../ffzip-rs", default-features = false }
+```
+
+The crate uses Rust edition 2024. Enable release optimization when benchmarking
+or distributing a consumer application.
+
+## Compress and decompress bytes
+
+```rust
+use ffzip_rs::deflate::{compress, decompress, CompressionLevel, Format};
+
+fn main() -> Result<(), ffzip_rs::deflate::Error> {
+    let input = b"Example input. Example input.";
+    let encoded = compress(input, CompressionLevel::BEST, Format::Raw)?;
+    let decoded = decompress(&encoded, Format::Raw, input.len() as u64)?;
+
+    assert_eq!(decoded, input);
+    Ok(())
+}
+```
+
+`Format` selects the stream wrapper.
+
+| Format | Specification | Integrity |
+|---|---|---|
+| `Raw` | RFC 1951 DEFLATE | None |
+| `Zlib` | RFC 1950 | Adler-32 |
+| `Gzip` | RFC 1952, one member | CRC-32 and input size |
+
+Levels range from 0 (stored blocks) to 9. `CompressionLevel::new(n)` validates
+a numeric level. The default level is 6.
+
+The output limit in `decompress` is mandatory. It bounds the decoded size and
+prevents unbounded output allocation. The function accepts exactly one stream
+and rejects truncation and trailing data.
+
+## Reuse the compressor
+
+Repeated calls to a `Compressor` reuse its matching and token buffers.
+
+```rust
+use ffzip_rs::deflate::{Compressor, CompressionLevel, Format};
+
+fn main() -> Result<(), ffzip_rs::deflate::Error> {
+    let mut encoder = Compressor::new(CompressionLevel::BEST);
+    let first = encoder.compress(b"first input", Format::Raw)?;
+    let second = encoder.compress(b"second input", Format::Raw)?;
+    assert!(!first.is_empty() && !second.is_empty());
+    Ok(())
+}
+```
+
+A compressor is mutable. Use one instance per worker rather than sharing it
+between simultaneous calls.
+
+## Reader and writer APIs
+
+`compress_reader` reads arbitrary-sized input into 1 MiB chunks, using one
+byte of lookahead to identify the last chunk. It writes compressed fragments
+as soon as they are complete. Both the reader and writer can be files, memory
+buffers or other implementations of the standard I/O traits.
+
+```rust,no_run
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use ffzip_rs::deflate::{Compressor, CompressionLevel, Format};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let input = File::open("input.txt")?;
+    let mut output = BufWriter::new(File::create("input.txt.gz")?);
+    let mut encoder = Compressor::new(CompressionLevel::BEST);
+
+    let stats = encoder.compress_reader(input, &mut output, Format::Gzip)?;
+    output.flush()?;
+    println!("{} -> {} bytes", stats.input_bytes, stats.output_bytes);
+    Ok(())
+}
+```
+
+Use `EncoderWriter` when integrating a compressor into an existing writer-based
+pipeline. Call `finish` explicitly.
+
+```rust
+use std::io::Write;
+use ffzip_rs::deflate::{EncoderWriter, CompressionLevel, Format};
+
+fn main() -> std::io::Result<()> {
+    let mut writer = EncoderWriter::new(Vec::new(), CompressionLevel::DEFAULT, Format::Zlib)?;
+    writer.write_all(b"first write")?;
+    writer.write_all(b"second write")?;
+    let encoded = writer.finish()?;
+    assert!(!encoded.is_empty());
+    Ok(())
+}
+```
+
+The low-level `Compressor::compress_chunk(input, last)` method accepts at most
+1 MiB and produces raw DEFLATE. Non-final fragments are byte-aligned; concatenate
+them in order and mark only the final fragment with `last = true`. This API makes
+it possible to parallelize compression without adding a second compressor or
+framing each chunk separately.
+
+For incremental decoding, `Decompressor::decode` reports consumed input,
+produced output and stream completion. The high-level `decompress_reader`
+function provides bounded buffers and an explicit output limit.
+
+### Streaming semantics
+
+FFZIP resets the compression dictionary at each 1 MiB boundary. It therefore
+provides bounded-memory bulk streaming and independent chunk compression, not
+an arbitrary-incremental zlib-compatible compression state machine.
+`EncoderWriter::flush()` flushes the underlying writer; it does not emit a
+partial pending chunk. `finish()` writes the remaining chunk and the trailer.
+
+The decoder is incremental and can read ordinary DEFLATE streams whose
+backreferences cross block boundaries. Preset dictionaries and concatenated gzip
+members are not supported by the convenience decoding API.
+
+## ZIP archives
+
+The existing archive functions remain available with the default feature.
+
+```rust,no_run
+fn main() -> Result<(), ffzip_rs::Error> {
+    ffzip_rs::compress("backup.zip", &["notes.txt", "photos"], 4, 6)?;
     ffzip_rs::extract("backup.zip", "restored", 4)?;
     Ok(())
 }
 ```
 
-`compress` walks files and directories recursively, keeps empty directories, and
-rejects symlinks, non-regular inputs, non-UTF-8 paths, and names that normalize
-to an unsafe path. The archive itself cannot be one of the inputs. Levels are
-`0..=9`; level 0 stores everything, and a worker count of 0 behaves like 1.
+The arguments are archive path, input paths, worker count and compression
+level for creation; archive path, output directory and worker count for
+extraction. A worker count of zero behaves as one. Level 0 stores files.
 
-`extract` creates the output directory when needed. Separate small DEFLATE
-entries and ffzip chunked entries are inflated in parallel; other entries stream
-through fixed-size buffers. Entry paths are validated before writing, output
-files are staged in the destination directory and moved into place after size
-and CRC checks, and symlinks are refused.
+Large archive members are split into independent 1 MiB chunks. A local-header
+extra field (`0xCAFE`) stores their compressed lengths for parallel extraction.
+Other ZIP readers ignore the extra field and read the member as a standard
+DEFLATE stream. Small files are batched independently, and archive order does
+not depend on worker completion order.
 
-## Benchmark: 24 MiB mixed tree at level 6
+Store (method 0), DEFLATE (method 8) and ZIP64 are supported. Encrypted and
+multi-disk archives are not supported. Extraction validates paths, rejects
+symlinks, and stages each file until its size and CRC-32 have been checked.
 
-Measured on Linux x86_64 with 16 logical CPUs: one warm-up run and five measured
-runs per tool, median shown. The corpus combines the committed fixture tree with
-two 4 MiB files each of text, mixed, and deterministic pseudo-random data.
-Archive bytes include local headers and central-directory records. 7z uses its
-default ZIP threading, Info-ZIP `zip` is single-threaded, and the zlib-rs row
-builds an equivalent ZIP through `flate2` with its `zlib-rs` backend.
+## Benchmark
 
-| Compressor | Version | Workers | Archive bytes | Ratio | Median ms | Min-max ms | MiB/s | Size vs best | Time vs fastest |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| ffzip-rs | 0.1.0 | 1 | 10235872 | 40.6% | 72.17 | 64.36-78.76 | 332.8 | +113439 B | 1.68x |
-| **ffzip-rs** | **0.1.0** | **16** | **10235872** | **40.6%** | **43.03** | 37.02-49.89 | **558.2** | +113439 B | **fastest** |
-| 7z | 7-Zip 26.06 | auto | 10131306 | 40.2% | 691.34 | 649.56-708.03 | 34.7 | +8873 B | 16.07x |
-| zip | Info-ZIP Zip 3.0 | 1 | 10122433 | 40.2% | 311.70 | 300.17-355.07 | 77.1 | best | 7.24x |
-| zlib-rs (flate2) | flate2 1.1.11 | 1 | 10366590 | 41.2% | 206.40 | 205.27-206.97 | 116.4 | +244157 B | 4.80x |
+Level 9, single worker, Silesia corpus (12 files, 211,938,580 bytes).
+Both compressors used independent 1 MiB chunks. Throughput is derived from
+the sum of the median end-to-end ZIP times per file across four paired runs.
 
-Reproduce the table with:
+| Encoder | Throughput | DEFLATE payload |
+|---|---:|---:|
+| FFZIP | 25.67 MiB/s | 67,263,881 B |
+| zlib-rs 0.6.9 | 15.94 MiB/s | 67,751,674 B |
+
+On this workload, FFZIP measured 61.1% higher throughput and a 0.72% smaller
+payload. The result is for ZIP compression, not streaming flush latency or
+all possible inputs. The reference's I/O pipeline differs from FFZIP's.
+
+The earlier fixture-tree benchmark remains in
+[tests/benchmark-report.md](tests/benchmark-report.md). To run it:
 
 ```sh
 cargo test --release --test benchmark -- --ignored --nocapture
 ```
 
-The committed report has the fixture listing, exact tool versions, and
-min/max timings: [tests/benchmark-report.md](tests/benchmark-report.md).
-
-## The extra field other readers ignore
-
-Chunked members are one standard DEFLATE stream made from independently parsed
-1 MiB pieces, with a sync-flush boundary between pieces. A local-header extra
-field (id `0xCAFE`) records the chunk size, chunk count, and each chunk's
-compressed length. ffzip-rs uses that table to inflate chunks in parallel. Other
-ZIP readers skip the unknown extra field and decompress the stream normally.
-
-## Paths, symlinks, and staged writes
-
-Archive names use forward slashes. Backslashes are converted, leading `/` and
-`./` are stripped, and any `..` component is rejected; absolute input paths keep
-their components with the leading separator removed. Directories are included as
-entries, even when empty, and children are visited in sorted order.
-
-On extraction, every name is resolved under the canonical output directory.
-Existing symlinks or non-directory components are refused, missing directories
-are created one component at a time, and each regular file is written to a
-temporary file beside its destination. The temporary file is only moved into
-place after the inflater reports the expected size and the CRC matches.
-
-## What the format refuses
-
-Only unencrypted ZIP and ZIP64 archives are read. Store (0) and DEFLATE (8) are
-supported; unsupported methods, encrypted members, and multi-disk archives
-return an error. ZIP64 local headers and central records are emitted
-automatically when sizes or offsets exceed the 32-bit fields. Archives written
-by other tools extract normally, with parallel inflate limited to separate
-small entries unless they carry the ffzip chunk table.
-
-## Manual, internals, and tools
-
-- [API reference](https://x3r0day.github.io/ffzip-rs/ffzip_rs/)
-- [How ffzip-rs works](https://x3r0day.github.io/ffzip-rs/ffzip_rs/how_it_works/index.html):
-  matcher tables, exact-cost block planner, chunk table, buffering, and the
-  extraction path.
-- [ffzip-tools](https://github.com/X3r0Day/ffzip-tools): command-line front end.
-- [Benchmark report](tests/benchmark-report.md)
-- [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md)
-
-## Local checks
+## Development
 
 ```sh
 cargo test --locked
+cargo test --locked --no-default-features --lib --test deflate_api
 cargo doc --locked --no-deps
 ```
+
+See the [API reference](https://x3r0day.github.io/ffzip-rs/ffzip_rs/),
+[architecture documentation](src/how_it_works.rs), and
+[ffzip-tools](https://github.com/X3r0Day/ffzip-tools) for a command-line
+interface. Flate2 is used only as a development dependency in compatibility tests
+and the legacy benchmark; it is not part of the runtime dependency graph.
 
 ## License
 
