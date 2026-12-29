@@ -14,4 +14,6 @@ the readers and writers you tested. For performance changes, include the
 baseline, input size, thread count, timing, and archive size.
 
 Keep CLI and GUI changes in [ffzip-tools](https://github.com/X3r0Day/ffzip-tools).
-Use [SECURITY.md](SECURITY.md) for private vulnerability reports.
+Use [SECURITY.md](SECURITY.md) for private vulnerability reports. Participation
+is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md); notable changes are
+recorded in [CHANGELOG.md](CHANGELOG.md).

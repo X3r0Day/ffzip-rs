@@ -1,5 +1,9 @@
 # ffzip-rs
 
+[![Tests](https://github.com/X3r0Day/ffzip-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/X3r0Day/ffzip-rs/actions/workflows/ci.yml)
+[![Documentation](https://github.com/X3r0Day/ffzip-rs/actions/workflows/pages.yml/badge.svg)](https://github.com/X3r0Day/ffzip-rs/actions/workflows/pages.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 A Rust library for DEFLATE compression, zlib and gzip streams, and ZIP archives.
 
 The compressor uses FFZIP's own encoder. Decompression uses zlib-rs directly.
@@ -7,7 +11,14 @@ Applications can use the crate without a flate2 wrapper.
 
 ## Installation
 
-Add the local checkout to Cargo.toml:
+Add the crate from Git:
+
+```toml
+[dependencies]
+ffzip-rs = { git = "https://github.com/X3r0Day/ffzip-rs" }
+```
+
+Or reference a local checkout:
 
 ```toml
 [dependencies]
@@ -19,7 +30,7 @@ gzip without ZIP file handling:
 
 ```toml
 [dependencies]
-ffzip-rs = { path = "../ffzip-rs", default-features = false }
+ffzip-rs = { git = "https://github.com/X3r0Day/ffzip-rs", default-features = false }
 ```
 
 The crate uses Rust edition 2024. Enable release optimization when benchmarking
@@ -247,6 +258,14 @@ See the [API reference](https://x3r0day.github.io/ffzip-rs/ffzip_rs/),
 [ffzip-tools](https://github.com/X3r0Day/ffzip-tools) for a command-line
 interface. Flate2 is used only as a development dependency in compatibility tests
 and the legacy benchmark; it is not part of the runtime dependency graph.
+
+## Project links
+
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Security policy](SECURITY.md)
+- [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ## License
 
