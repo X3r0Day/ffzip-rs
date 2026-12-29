@@ -1,86 +1,70 @@
-//! ZIP compression and extraction where thread count is not tied to file size.
+//! Native DEFLATE compression and parallel ZIP archives.
 //!
-//! `ffzip-rs` splits large members into independent 1 MiB chunks and batches
-//! small files through reusable per-worker encoders. Both paths write ordinary
-//! ZIP archives using Store or DEFLATE, with ZIP64 where sizes or offsets need
-//! it. Entries stay in input order, so the same input list and level produce
-//! identical archive bytes regardless of how many workers are used.
+//! The [deflate] module provides reusable compressors, bounded reader/writer
+//! interfaces, and incremental decompression. It emits raw DEFLATE, zlib, and
+//! gzip streams. Compression uses FFZIP's own encoder; decoding uses zlib-rs
+//! directly. No flate2 dependency is required by downstream crates.
 //!
-//! # Two calls, explicit knobs
+//! The default ZIP feature provides archive creation and extraction. Large
+//! members use independent 1 MiB chunks; small files are compressed in batches.
+//! Worker count does not affect archive bytes.
 //!
-//! Use paths relative to the working directory when archive names should match
-//! the paths on disk. Compression levels run from 0 (store only) through 9
-//! (smallest output, slowest). A thread count of 0 is treated as 1.
+//! # Raw DEFLATE
 //!
-//! ```no_run
-//! # fn main() -> Result<(), ffzip_rs::Error> {
-//! let threads = 4;
-//! ffzip_rs::compress("backup.zip", &["notes.txt", "data.bin"], threads, 6)?;
-//! ffzip_rs::extract("backup.zip", "restored", threads)?;
-//! # Ok(())
-//! # }
+//! ```
+//! use ffzip_rs::deflate::{compress, decompress, CompressionLevel, Format};
+//!
+//! let input = b"example input";
+//! let encoded = compress(input, CompressionLevel::BEST, Format::Raw)?;
+//! assert_eq!(decompress(&encoded, Format::Raw, input.len() as u64)?, input);
+//! # Ok::<(), ffzip_rs::deflate::Error>(())
 //! ```
 //!
-//! # What lands in the archive
+//! # ZIP archives (default feature)
 //!
-//! Inputs may be files or directories. Directories are walked recursively in
-//! sorted order, including empty ones, and entries are written in discovery
-//! order. Symlinks and non-regular files are refused. Archive names use forward
-//! slashes; backslashes are converted, leading `/` and `./` are stripped, and
-//! names containing `..` are rejected.
+//! ```no_run
+//! # #[cfg(feature = "zip")]
+//! # fn main() -> Result<(), ffzip_rs::Error> {
+//! ffzip_rs::compress("backup.zip", &["notes.txt", "data"], 4, 6)?;
+//! ffzip_rs::extract("backup.zip", "restored", 4)?;
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "zip"))] fn main() {}
+//! ```
 //!
-//! Entries use method 0 when compression does not make them smaller, otherwise
-//! method 8 (DEFLATE). Large members are split into 1 MiB chunks separated by a
-//! sync-flush boundary, and a local-header extra field records each chunk's
-//! compressed length so extraction can inflate chunks in parallel. Other ZIP
-//! readers ignore that extra field and read the member as one normal DEFLATE
-//! stream.
+//! Levels range from 0 (stored) to 9. A worker count of zero is treated as one.
+//! ZIP extraction supports Store and DEFLATE, ZIP64, and rejects encrypted
+//! or multi-disk archives. Output is validated against member CRC and size.
+//! See [how_it_works] for the architecture and chunk index.
 //!
-//! # Extraction rules
-//!
-//! [`extract`] accepts archives from ffzip-rs and ordinary ZIP writers. Entry
-//! names are validated under the canonical output directory before anything is
-//! written. Output files are staged in the destination directory and moved into
-//! place only after size and CRC checks, and symlinks are refused in both the
-//! archive and the output tree. Separate small DEFLATE entries and large members
-//! carrying ffzip's chunk table are inflated in parallel; other entries stream
-//! through fixed-size buffers.
-//!
-//! Unencrypted ZIP and ZIP64 are supported. Unsupported compression methods,
-//! encrypted members, and multi-disk archives return an error.
-//!
-//! # Internals, benchmark, and project links
-//!
-//! The [`how_it_works`] module walks through the matcher, block planner, chunk
-//! table, worker buffering, and extraction path. The README carries the current
-//! benchmark table and build notes.
-//!
-//! - [Project README](https://github.com/X3r0Day/ffzip-rs#readme)
-//! - [Benchmark report](https://github.com/X3r0Day/ffzip-rs/blob/master/tests/benchmark-report.md)
-//! - [ffzip-tools command line](https://github.com/X3r0Day/ffzip-tools)
-//!
-//! [how_it_works]: crate::how_it_works
-
+pub mod deflate;
 pub mod how_it_works;
 
 mod codec;
+#[cfg(feature = "zip")]
 mod handlers;
 
+#[cfg(feature = "zip")]
 use std::fmt;
+#[cfg(feature = "zip")]
 use std::path::Path;
 
+#[cfg(feature = "zip")]
 use handlers::handler::{handle_compress, handle_extract};
 
 /// An archive, path, or I/O error.
+#[cfg(feature = "zip")]
 #[derive(Debug)]
 pub struct Error(String);
 
+#[cfg(feature = "zip")]
 impl fmt::Display for Error {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str(&self.0)
 	}
 }
 
+#[cfg(feature = "zip")]
 impl std::error::Error for Error {}
 
 /// Create a ZIP archive from files and directories.
@@ -98,6 +82,7 @@ impl std::error::Error for Error {}
 ///
 /// Returns an error for an invalid level, empty input list, non-UTF-8 path,
 /// unsafe entry name, or an I/O or compression failure.
+#[cfg(feature = "zip")]
 pub fn compress(
 	archive: impl AsRef<Path>,
 	files: &[impl AsRef<Path>],
@@ -131,6 +116,7 @@ pub fn compress(
 ///
 /// Returns an error for a malformed or unsupported archive, an unsafe entry
 /// path, a size or CRC mismatch, or an I/O failure.
+#[cfg(feature = "zip")]
 pub fn extract(
 	archive: impl AsRef<Path>,
 	outdir: impl AsRef<Path>,
@@ -140,6 +126,7 @@ pub fn extract(
 		.map_err(Error)
 }
 
+#[cfg(feature = "zip")]
 fn path_str(path: &Path) -> Result<&str, Error> {
 	path.to_str().ok_or_else(|| Error(format!("path is not UTF-8: {}", path.display())))
 }

@@ -3,7 +3,7 @@ use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crc32fast::Hasher;
-use flate2::{Decompress, FlushDecompress, Status};
+use zlib_rs::{Inflate, InflateFlush, Status};
 
 use crate::codec::Encoder;
 
@@ -614,7 +614,7 @@ fn extract_serial(
 			total += n as u64;
 		}
 	} else if method == 8 {
-		let mut z = Decompress::new(false);
+		let mut z = Inflate::new(false, 15);
 		let mut inbuf = vec![0u8; COPY_BUF];
 		let mut outbuf = vec![0u8; COPY_BUF];
 		let mut file_off = data_off;
@@ -633,8 +633,8 @@ fn extract_serial(
 			let before_in = z.total_in();
 			let before_out = z.total_out();
 			let status = z
-				.decompress(&inbuf[in_pos..in_len], &mut outbuf, FlushDecompress::None)
-				.map_err(|e| format!("inflate failed: {}", e))?;
+				.decompress(&inbuf[in_pos..in_len], &mut outbuf, InflateFlush::NoFlush)
+				.map_err(|e| format!("inflate failed: {}", e.as_str()))?;
 			let din = (z.total_in() - before_in) as usize;
 			let dout = (z.total_out() - before_out) as usize;
 			in_pos += din;

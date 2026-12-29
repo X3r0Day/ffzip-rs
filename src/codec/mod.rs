@@ -4,6 +4,7 @@ mod matching;
 mod strategies;
 
 pub(crate) use encoder::Encoder;
+pub(crate) use deflate::stored_blocks;
 
 #[cfg(test)]
 fn encode_repeated(input: &[u8], last: bool) -> Option<Vec<u8>> {

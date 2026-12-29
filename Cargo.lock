@@ -46,6 +46,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "tempfile",
+ "zlib-rs",
 ]
 
 [[package]]
