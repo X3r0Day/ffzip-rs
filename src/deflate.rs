@@ -272,6 +272,15 @@ fn write_fragment(out: &mut impl Write, bytes: &[u8]) -> io::Result<u64> {
     Ok(bytes.len() as u64)
 }
 
+fn flush_sink(out: &mut impl Write) -> io::Result<()> {
+    loop {
+        match out.flush() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 enum Frame {
     Raw,
     Zlib(u32),
@@ -337,10 +346,12 @@ impl Frame {
 
 /// A buffered compressor implementing `std::io::Write`.
 ///
-/// Writes of any size are assembled into 1 MiB chunks. `flush()` flushes the
-/// underlying writer only; it does not force a DEFLATE boundary. Call
-/// [`EncoderWriter::finish`] to emit the final chunk and trailer. Dropping an
-/// unfinished writer does not emit data.
+/// Writes of any size are assembled into 1 MiB chunks. [`Write::flush`] makes
+/// all input written so far available to a decoder, without ending the stream.
+/// Flushing a partial chunk starts a new chunk on the next write and can reduce
+/// compression. With no explicit flushes, output matches [`Compressor::compress`].
+/// Call [`EncoderWriter::finish`] to emit the final block and trailer. Dropping
+/// an unfinished writer does not finalize the stream.
 pub struct EncoderWriter<W: Write> {
     inner: W,
     compressor: Compressor,
@@ -388,7 +399,7 @@ impl<W: Write> EncoderWriter<W> {
     pub fn finish(mut self) -> io::Result<W> {
         self.emit(true)?;
         self.frame.write_trailer(&mut self.inner)?;
-        self.inner.flush()?;
+        flush_sink(&mut self.inner)?;
         Ok(self.inner)
     }
 }
@@ -409,7 +420,10 @@ impl<W: Write> Write for EncoderWriter<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.check()?;
-        self.inner.flush()
+        if !self.pending.is_empty() {
+            self.emit(false)?;
+        }
+        flush_sink(&mut self.inner)
     }
 }
 

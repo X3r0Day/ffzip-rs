@@ -106,7 +106,6 @@ fn streaming_reader_and_writer_keep_exact_chunk_boundaries() {
             let mut writer = EncoderWriter::new(Vec::new(), Level::BEST, format).unwrap();
             for chunk in data.chunks(2791) {
                 writer.write_all(chunk).unwrap();
-                writer.flush().unwrap();
             }
             assert_eq!(
                 writer.finish().unwrap(),
@@ -120,6 +119,103 @@ fn streaming_reader_and_writer_keep_exact_chunk_boundaries() {
             assert_eq!(stats.output_bytes, size as u64);
             assert_eq!(out, data);
         }
+    }
+}
+
+#[test]
+fn explicit_flush_delivers_pending_input_without_finishing() {
+    use flate2::{Decompress, FlushDecompress, Status};
+    use std::{cell::RefCell, rc::Rc};
+
+    // Accept short writes, expose delivered bytes to the reader while the
+    // writer is alive, and interrupt the first attempt at each sink flush.
+    struct Sink {
+        bytes: Rc<RefCell<Vec<u8>>>,
+        interrupt: bool,
+    }
+    impl Write for Sink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let n = data.len().min(3);
+            self.bytes.borrow_mut().extend_from_slice(&data[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        }
+    }
+
+    for level in [Level::NONE, Level::BEST] {
+        for format in [Format::Raw, Format::Zlib, Format::Gzip] {
+            let bytes = Rc::new(RefCell::new(Vec::new()));
+            let sink = Sink {
+                bytes: Rc::clone(&bytes),
+                interrupt: false,
+            };
+            let mut writer = EncoderWriter::new(sink, level, format).unwrap();
+            let header_len = bytes.borrow().len();
+            writer.flush().unwrap();
+            assert_eq!(bytes.borrow().len(), header_len);
+
+            let mut dec = match format {
+                Format::Raw => Decompress::new(false),
+                Format::Zlib => Decompress::new(true),
+                Format::Gzip => Decompress::new_gzip(15),
+            };
+            let mut out = [0; 64];
+            for part in [b"first message".as_slice(), b"second message"] {
+                writer.write_all(part).unwrap();
+                writer.flush().unwrap();
+                let available = bytes.borrow();
+                let before = dec.total_out();
+                let status = dec
+                    .decompress(
+                        &available[dec.total_in() as usize..],
+                        &mut out,
+                        FlushDecompress::None,
+                    )
+                    .unwrap();
+                assert_ne!(status, Status::StreamEnd);
+                assert_eq!(dec.total_in(), available.len() as u64);
+                assert_eq!(&out[..(dec.total_out() - before) as usize], part);
+                drop(available);
+
+                writer.flush().unwrap();
+                assert_eq!(bytes.borrow().len() as u64, dec.total_in());
+            }
+            writer.finish().unwrap();
+            let available = bytes.borrow();
+            let before = dec.total_out();
+            let status = dec
+                .decompress(
+                    &available[dec.total_in() as usize..],
+                    &mut out,
+                    FlushDecompress::Finish,
+                )
+                .unwrap();
+            assert_eq!(status, Status::StreamEnd);
+            assert_eq!(dec.total_in(), available.len() as u64);
+            assert_eq!(dec.total_out(), before);
+        }
+    }
+}
+
+#[test]
+fn decode_reader_accepts_one_byte_reads_through_headers_and_trailers() {
+    let data = input(1003);
+    for format in [Format::Raw, Format::Zlib, Format::Gzip] {
+        let code = compress(&data, Level::BEST, format).unwrap();
+        let reader = ShortReader {
+            max: 1,
+            ..short(&code)
+        };
+        let mut out = Vec::new();
+        let stats = decompress_reader(reader, &mut out, format, data.len() as u64).unwrap();
+        assert_eq!(out, data);
+        assert_eq!(stats.input_bytes, code.len() as u64);
     }
 }
 
@@ -201,17 +297,29 @@ fn limits_and_integrity_are_enforced() {
 
 #[test]
 fn writer_output_failure_is_reported() {
-    struct Broken;
+    struct Broken(usize);
     impl Write for Broken {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("test failure"))
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                return Err(io::Error::other("test failure"));
+            }
+            let n = self.0.min(data.len());
+            self.0 -= n;
+            Ok(n)
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-    let mut writer = EncoderWriter::new(Broken, Level::BEST, Format::Raw).unwrap();
+    let mut writer = EncoderWriter::new(Broken(2), Level::BEST, Format::Raw).unwrap();
     writer.write_all(&input(CHUNK_SIZE)).unwrap();
     assert!(writer.write(&[1]).is_err());
+    assert!(writer.finish().is_err());
+
+    let mut writer = EncoderWriter::new(Broken(2), Level::NONE, Format::Raw).unwrap();
+    writer.write_all(b"partial message").unwrap();
+    assert!(writer.flush().is_err());
+    assert!(writer.write(b"more").is_err());
+    assert!(writer.flush().is_err());
     assert!(writer.finish().is_err());
 }
