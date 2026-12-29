@@ -1,4 +1,4 @@
-use super::super::matching::Matcher;
+use super::super::matching::MatchFinder;
 use super::{MATCH_TAG, MIN_STORE_RUN, SKIP_AFTER, stored_detect};
 
 pub(crate) struct Tuning {
@@ -19,7 +19,7 @@ pub(crate) fn tuning(level: u32) -> Tuning {
 		6 => Tuning { depth: 10, nice: 32, lazy_depth: 4, lazy_max: 128, max_match: 258 },
 		7 => Tuning { depth: 12, nice: 32, lazy_depth: 4, lazy_max: 258, max_match: 258 },
 		8 => Tuning { depth: 14, nice: 32, lazy_depth: 4, lazy_max: 258, max_match: 258 },
-		_ => Tuning { depth: 32, nice: 32, lazy_depth: 4, lazy_max: 258, max_match: 258 },
+		_ => Tuning { depth: 32, nice: 128, lazy_depth: 32, lazy_max: 258, max_match: 258 },
 	}
 }
 
@@ -31,11 +31,11 @@ pub(crate) enum Step {
 }
 
 #[inline(always)]
-pub(crate) fn step(
+pub(crate) fn step<M: MatchFinder>(
 	input: &[u8],
 	pos: &mut usize,
 	tune: &Tuning,
-	matcher: &mut Matcher,
+	matcher: &mut M,
 	tokens: &mut Vec<u32>,
 	misses: &mut u32,
 	matches: &mut usize,
@@ -44,7 +44,39 @@ pub(crate) fn step(
 	if best.len > tune.max_match {
 		best.len = tune.max_match;
 	}
-	if best.len >= 3 && best.len <= tune.lazy_max && *pos + 5 <= input.len() {
+	let mut indexed_ahead = 0usize;
+	if tune.depth >= 32 && best.len >= 3 {
+		// A lazy search is also the insertion of the next position.  If
+		// that match wins, reuse it rather than searching the same history twice.
+		while best.len < tune.nice && *pos + 5 <= input.len() {
+			let next = matcher.search_above(input, *pos + 1, tune.lazy_depth, tune.nice, best.saving + 4);
+			indexed_ahead = 1;
+			if next.saving > best.saving + 4 && next.len >= 3 {
+				tokens.push(input[*pos] as u32);
+				*pos += 1;
+				best = next;
+				*misses = 0;
+				indexed_ahead = 0;
+				continue;
+			}
+			// A second lazy candidate can justify two literals. Its search
+			// also inserts that position, avoiding repeated hash work.
+			if matcher.second_lazy(best) && *pos + 6 <= input.len() {
+				let second = matcher.search_above(input, *pos + 2, (tune.lazy_depth / 2).max(1), tune.nice, best.saving + 12);
+				indexed_ahead = 2;
+				if second.saving > best.saving + 12 && second.len >= 3 {
+					tokens.push(input[*pos] as u32);
+					tokens.push(input[*pos+1] as u32);
+					*pos += 2;
+					best = second;
+					*misses = 0;
+					indexed_ahead = 0;
+					continue;
+				}
+			}
+			break;
+		}
+	} else if best.len >= 3 && best.len <= tune.lazy_max && *pos + 5 <= input.len() {
 		let next = matcher.search_at(input, *pos + 1, tune.lazy_depth, tune.nice);
 		if next.saving > best.saving + 4 {
 			tokens.push(input[*pos] as u32);
@@ -53,18 +85,13 @@ pub(crate) fn step(
 			return Step::Continue;
 		}
 	}
-
 	if best.len >= 3 {
+		let end = *pos + best.len as usize;
 		tokens.push(MATCH_TAG | ((best.len as u32) << 16) | best.dist as u32);
 		*matches += 1;
 		*misses = 0;
 		let start = *pos;
-		let end = start + best.len as usize;
-		for i in start + 1..end {
-			if i + 4 <= input.len() {
-				matcher.insert(input, i);
-			}
-		}
+		matcher.insert_match(input,start + 1 + indexed_ahead,end,best.dist as usize);
 		*pos = end;
 		return Step::Continue;
 	}
@@ -102,11 +129,7 @@ pub(crate) fn step(
 				tokens.push(MATCH_TAG | ((hit.len as u32) << 16) | hit.dist as u32);
 				*matches += 1;
 				let end = probe + hit.len as usize;
-				for i in probe + 1..end {
-					if i + 4 <= input.len() {
-						matcher.insert(input, i);
-					}
-				}
+				matcher.insert_match(input,probe+1,end,hit.dist as usize);
 				*pos = end;
 				found = true;
 				break;

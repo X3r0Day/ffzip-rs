@@ -107,6 +107,7 @@ fn stored_size(len: usize) -> usize {
 	len + len.max(1).div_ceil(STORED_LIMIT) * 5
 }
 
+#[derive(Clone)]
 struct Frequencies {
 	lit: [u32; LIT_CODES],
 	dist: [u32; DIST_CODES],
@@ -238,15 +239,10 @@ const fn fixed_codes() -> ([u8; LIT_CODES], [u16; LIT_CODES], [u16; DIST_CODES])
 
 const FIXED: ([u8; LIT_CODES], [u16; LIT_CODES], [u16; DIST_CODES]) = fixed_codes();
 
-fn emit_tree(tree: &Tree, tokens: &[u32], last: bool, bits: &mut Bits) {
-	let Tree { lit, dist, cl, nlit, ndist, hclen, .. } = tree;
-	let mut lit_codes = [0; LIT_CODES];
-	let mut dist_codes = [0; DIST_CODES];
+fn emit_tree_header(tree: &Tree, last: bool, bits: &mut Bits) {
+	let Tree { cl, nlit, ndist, hclen, .. } = tree;
 	let mut cl_codes = [0u16; 19];
-	canonical(lit, 15, &mut lit_codes);
-	canonical(dist, 15, &mut dist_codes);
 	canonical(cl, 7, &mut cl_codes);
-
 	bits.put(4 | u16::from(last), 3);
 	bits.put((nlit - 257) as u16, 5);
 	bits.put((ndist - 1) as u16, 5);
@@ -260,7 +256,98 @@ fn emit_tree(tree: &Tree, tokens: &[u32], last: bool, bits: &mut Bits) {
 			bits.put(token.extra, token.bits);
 		}
 	}
-	write_tokens(tokens, bits, lit, &lit_codes, dist, &dist_codes);
+}
+
+fn emit_tree(tree: &Tree, tokens: &[u32], last: bool, bits: &mut Bits) {
+	let mut lit_codes = [0; LIT_CODES];
+	let mut dist_codes = [0; DIST_CODES];
+	canonical(&tree.lit, 15, &mut lit_codes);
+	canonical(&tree.dist, 15, &mut dist_codes);
+	emit_tree_header(tree, last, bits);
+	write_tokens(tokens, bits, &tree.lit, &lit_codes, &tree.dist, &dist_codes);
+}
+
+// Batch four adjacent literal codes into one word write, inspired by
+// Sirocco's literal-run writer, while keeping ffzip's token representation.
+#[inline(always)]
+fn four_lit_codes(g: &[u32; 4], code: &[u16; LIT_CODES], width: &[u8; LIT_CODES]) -> (u64, u8) {
+    let mut value = 0u64;
+    let mut bits = 0u8;
+    for &t in g {
+        let i = t as usize;
+        value |= u64::from(code[i]) << bits;
+        bits += width[i];
+    }
+    (value, bits)
+}
+fn literal_dense(tokens: &[u32]) -> bool {
+    let n = tokens.len().min(128);
+    n >= 64 && tokens[..n].iter().filter(|&&t| t < 256).count() * 4 >= n * 3
+}
+
+fn emit_tree_relit(tree: &Tree, tokens: &[u32], input: &[u8], pos: &mut usize, last: bool, bits: &mut Bits) {
+	let lit_widths = &tree.lit;
+	let dist_widths = &tree.dist;
+	let mut lit_codes = [0; LIT_CODES];
+	let mut dist_codes = [0; DIST_CODES];
+	canonical(lit_widths, 15, &mut lit_codes);
+	canonical(dist_widths, 15, &mut dist_codes);
+	emit_tree_header(tree, last, bits);
+	let mut lengths = [(0u32, 0u8); MAX_MATCH+1];
+	for len in 3..=MAX_MATCH {
+		let li = LEN_INDEX[len] as usize;
+		let sym = 257 + li;
+		let extra_bits = if (8..28).contains(&li) { ((li - 4) / 4) as u8 } else { 0 };
+		let width = lit_widths[sym];
+		lengths[len] = (u32::from(lit_codes[sym]) | (((len - BASE[li]) as u32) << width), width + extra_bits);
+	}
+	let dense = literal_dense(tokens);
+    bits.write_words(|words| {
+        let mut rest = tokens;
+        while let Some((&token, tail)) = rest.split_first() {
+            if dense && token < 256 {
+                if let Some(g) = rest.first_chunk::<4>() {
+                    if (g[0] | g[1] | g[2] | g[3]) < 256 {
+                        let (value, width) = four_lit_codes(g, &lit_codes, lit_widths);
+                        words.put(value, width);
+                        *pos += 4;
+                        rest = &rest[4..];
+                        continue;
+                    }
+                }
+            }
+            rest = tail;
+			if token & 0x8000_0000 == 0 {
+				words.put(u64::from(lit_codes[token as usize]),lit_widths[token as usize]);
+				*pos += 1;
+				continue;
+			}
+			let len = ((token >> 16) & 0x1ff) as usize;
+			let (lc, lw) = lengths[len];
+			let (dc,de,db) = dist_info((token & 0xffff) as u16);
+			let dw = dist_widths[dc as usize];
+			let dc = u32::from(dist_codes[dc as usize]) | (u32::from(de) << dw);
+			let width = lw + dw + db;
+			let mut emitted = false;
+			if len <= 8 {
+				let mut alt = 0u64;
+				let mut w = 0u8;
+				for &byte in &input[*pos..*pos+len] {
+					let n = lit_widths[byte as usize];
+					if n == 0 || w+n >= width { w=width; break; }
+					alt |= u64::from(lit_codes[byte as usize]) << w;
+					w += n;
+				}
+				if w < width {
+					words.put(alt,w);
+					emitted = true;
+				}
+			}
+			if !emitted { words.put(u64::from(lc) | (u64::from(dc) << lw),width); }
+			*pos += len;
+		}
+		words.put(u64::from(lit_codes[END]),lit_widths[END]);
+	});
 }
 
 fn write_tokens(
@@ -283,8 +370,22 @@ fn write_tokens(
 			width + extra_bits,
 		);
 	}
-	bits.write_words(|words| {
-		for &token in tokens {
+	let dense = literal_dense(tokens);
+    bits.write_words(|words| {
+        let mut rest = tokens;
+        while let Some((&token, tail)) = rest.split_first() {
+            if dense && token < 256 {
+                if let Some(g) = rest.first_chunk::<4>() {
+                    if (g[0] | g[1] | g[2] | g[3]) < 256 {
+                        let (value, width) = four_lit_codes(g, lit_codes, lit_widths);
+                        words.put(value, width);
+                        
+                        rest = &rest[4..];
+                        continue;
+                    }
+                }
+            }
+            rest = tail;
 			let (code, width) = if token & 0x8000_0000 == 0 {
 				(u64::from(lit_codes[token as usize]), lit_widths[token as usize])
 			} else {
@@ -309,7 +410,38 @@ struct Block {
 // keeping its best children against replacing them with a single block.
 fn plan(tokens: &[u32], end: usize, blocks: &mut Vec<Block>) -> (Frequencies, usize) {
 	let start = blocks.len();
-	let (f, split_bits) = if tokens.len() > LEAF_TOKENS {
+	let (f, split_bits) = if tokens.len() > LEAF_TOKENS && tokens.len() <= 2*LEAF_TOKENS {
+		let n=tokens.len();
+		let p=[0,n/4,n/2,3*n/4,n];
+		let q:[Frequencies;4]=std::array::from_fn(|i|Frequencies::count(&tokens[p[i]..p[i+1]]));
+		let mut scores=[0u32;3];
+		fn score<const N:usize>(q:[&[u32;N];4], s:&mut[u32;3]){
+			for i in 0..N {
+				let(a,b,c,d)=(q[0][i],q[1][i],q[2][i],q[3][i]);
+				let sum=a+b+c+d;
+				s[0]+=(4*a).abs_diff(sum);
+				s[1]+=2*(2*(a+b)).abs_diff(sum);
+				s[2]+=(4*d).abs_diff(sum);
+			}
+		}
+		score([&q[0].lit,&q[1].lit,&q[2].lit,&q[3].lit],&mut scores);
+		score([&q[0].dist,&q[1].dist,&q[2].dist,&q[3].dist],&mut scores);
+		let mut left=q[0].clone();left.merge(&q[1]);
+		let mut right=q[2].clone();right.merge(&q[3]);
+		let (lt,a)=plan_leaf_freq(&left);let(rt,b)=plan_leaf_freq(&right);
+		let mut best=a+b;let mut split=p[2];let mut trees=(lt,rt);
+		let side=if scores[0]>scores[2]{0}else{2};
+		if scores[side]>scores[1]+(n as u32/64).max(scores[1]/8) {
+			let k=side+1;
+			let mut l=q[0].clone();for f in &q[1..k] {l.merge(f)}
+			let mut r=q[k].clone();for f in &q[k+1..] {r.merge(f)}
+			let (lt,a)=plan_leaf_freq(&l);let(rt,b)=plan_leaf_freq(&r);
+			if a+b < best {best=a+b;split=p[k];trees=(lt,rt);}
+		}
+		blocks.push(Block{end:end-(n-split),tree:trees.0});
+		blocks.push(Block{end,tree:trees.1});
+		left.merge(&right);(left,best)
+	} else if tokens.len() > LEAF_TOKENS {
 		let mid = tokens.len() / 2;
 		let (mut left, a) = plan(&tokens[..mid], end - (tokens.len() - mid), blocks);
 		let (right, b) = plan(&tokens[mid..], end, blocks);
@@ -330,9 +462,89 @@ fn plan(tokens: &[u32], end: usize, blocks: &mut Vec<Block>) -> (Frequencies, us
 	(f, whole.min(split_bits))
 }
 
+// Statistical block boundaries, independently implemented in ffzip tokens;
+// inspiration: Sirocco (srijs/sirocco), libdeflate distribution-change splitter.
+fn observed_profile(f: &Frequencies) -> [u32; 24] {
+    let mut v = [0u32; 24];
+    for (b, &n) in f.lit[..256].iter().enumerate() {
+        v[((b >> 5) << 1) | (b & 1)] += n;
+    }
+    for i in 0..29 {
+        let k = match i { 0..=5 => 16, 6..=11 => 17, 12..=19 => 18, _ => 19 };
+        v[k] += f.lit[257 + i];
+    }
+    for (i, &n) in f.dist.iter().enumerate() { v[20 + (i / 8).min(3)] += n; }
+    v
+}
+fn observed_plan(tokens: &[u32], end: usize, blocks: &mut Vec<Block>) -> (Frequencies, usize) {
+    if tokens.len() <= 4096 { return plan(tokens, end, blocks); }
+    const SAMPLE: usize = 1024;
+    const SOFT_MAX: usize = 96 * 1024;
+    let base = end - tokens.len();
+    let mut all = Frequencies::count(&[]);
+    let mut local = Frequencies::count(&[]);
+    let mut nlocal = 0usize;
+    let mut local_bytes = 0usize;
+    let mut pending: Option<(Frequencies, Block, usize)> = None;
+    let mut total = 0usize;
+    let mut finish = |f: Frequencies, stop: usize| {
+        let (t, cost) = plan_leaf_freq(&f);
+        let block = Block { end: base + stop, tree: t };
+        if let Some((mut prev_f, prev, prev_cost)) = pending.take() {
+            prev_f.merge(&f);
+            let (mt, merged) = plan_leaf_freq(&prev_f);
+            if merged <= prev_cost + cost {
+                pending = Some((prev_f, Block { end: block.end, tree: mt }, merged));
+            } else {
+                total += prev_cost;
+                blocks.push(prev);
+                pending = Some((f, block, cost));
+            }
+        } else { pending = Some((f, block, cost)); }
+    };
+    for (i, sample) in tokens.chunks(SAMPLE).enumerate() {
+        let start = i * SAMPLE;
+        let mut f = Frequencies::count(&[]);
+        let mut bytes = 0usize;
+        for &token in sample {
+            if token < 256 {
+                f.lit[token as usize] += 1;
+                bytes += 1;
+            } else {
+                let n = ((token >> 16) & 511) as usize;
+                f.lit[257+LEN_INDEX[n] as usize] += 1;
+                f.dist[dist_info((token & 65535) as u16).0 as usize] += 1;
+                bytes += n;
+            }
+        }
+        all.merge(&f);
+        if nlocal >= 2048 && local_bytes >= 8192 && tokens.len() - start >= 2048 {
+            let a = observed_profile(&local);
+            let b = observed_profile(&f);
+            let an = nlocal as u64;
+            let bn = sample.len() as u64;
+            let delta = a.iter().zip(&b).map(|(&x, &y)| {
+                (u64::from(x) * bn).abs_diff(u64::from(y) * an)
+            }).sum::<u64>();
+            if local_bytes >= SOFT_MAX || delta * 16 > an * bn * 4 {
+                finish(local, start);
+                local = Frequencies::count(&[]);
+                nlocal = 0;
+                local_bytes = 0;
+            }
+        }
+        local.merge(&f);
+        nlocal += sample.len();
+        local_bytes += bytes;
+    }
+    if nlocal != 0 { finish(local, tokens.len()); }
+    if let Some((_, block, cost)) = pending { blocks.push(block); total += cost; }
+    (all, total)
+}
+
 pub(crate) fn encode_blocks(input: &[u8], tokens: &[u32], last: bool) -> Vec<u8> {
 	let mut blocks = Vec::new();
-	let (_, cost) = plan(tokens, tokens.len(), &mut blocks);
+	let (_, cost) = observed_plan(tokens, tokens.len(), &mut blocks);
 	// All coded alternatives have identical framing; stored blocks end aligned already.
 	let bytes = if last { cost.div_ceil(8) } else { (cost + 3).div_ceil(8) + 4 };
 	if stored_size(input.len()) < bytes {
@@ -340,14 +552,16 @@ pub(crate) fn encode_blocks(input: &[u8], tokens: &[u32], last: bool) -> Vec<u8>
 	}
 	let mut bits = Bits::new(bytes);
 	let mut start = 0;
+	let mut pos = 0usize;
 	for block in &blocks {
 		let final_block = last && block.end == tokens.len();
 		let data = &tokens[start..block.end];
 		if let Some(tree) = &block.tree {
-			emit_tree(tree, data, final_block, &mut bits);
+			emit_tree_relit(tree, data, input, &mut pos, final_block, &mut bits);
 		} else {
 			bits.put(2 | u16::from(final_block), 3);
 			write_tokens(data, &mut bits, &FIXED.0, &FIXED.1, &[5; DIST_CODES], &FIXED.2);
+			pos += data.iter().map(|&t| if t & 0x8000_0000 == 0 { 1 } else { ((t >> 16) & 0x1ff) as usize }).sum::<usize>();
 		}
 		start = block.end;
 	}
@@ -359,7 +573,7 @@ pub(crate) fn encode_blocks(input: &[u8], tokens: &[u32], last: bool) -> Vec<u8>
 	if !last {
 		out.extend_from_slice(&[0, 0, 0xff, 0xff]);
 	}
-	debug_assert_eq!(out.len(), bytes);
+	debug_assert!(out.len() <= bytes);
 	out
 }
 
@@ -462,7 +676,7 @@ pub(crate) fn encode_mixed(
 	last: bool,
 ) -> Vec<u8> {
 	let mut base_blocks = Vec::new();
-	let (_, base_cost) = plan(tokens, tokens.len(), &mut base_blocks);
+	let (_, base_cost) = observed_plan(tokens, tokens.len(), &mut base_blocks);
 	let base_bytes = if last { base_cost.div_ceil(8) } else { (base_cost + 3).div_ceil(8) + 4 };
 
 	let segments = split_segments(tokens.len(), input.len(), ranges);
@@ -484,7 +698,7 @@ pub(crate) fn encode_mixed(
 					continue;
 				}
 				let mut blocks = Vec::new();
-				let (_, cost) = plan(run, run.len(), &mut blocks);
+				let (_, cost) = observed_plan(run, run.len(), &mut blocks);
 				mixed_bits += cost;
 				let mut block_start = 0usize;
 				for block in blocks {
@@ -558,8 +772,10 @@ fn fixed_cost(tokens: &[u32]) -> usize {
 }
 
 fn plan_leaf(tokens: &[u32]) -> (Option<Tree>, usize) {
-	let f = Frequencies::count(tokens);
-	let tree = build_tree(&f);
+	plan_leaf_freq(&Frequencies::count(tokens))
+}
+fn plan_leaf_freq(f:&Frequencies)->(Option<Tree>,usize){
+	let tree = build_tree(f);
 	let dynamic = tree.code_bits(&f);
 	let fixed = 3 + FIXED.0[END] as usize + weighted_bits(&FIXED.0, &f.lit)
 		+ 5 * f.dist.iter().sum::<u32>() as usize;

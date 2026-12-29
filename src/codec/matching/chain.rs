@@ -19,10 +19,10 @@ pub(crate) struct Match {
 	pub(crate) saving: i32,
 }
 
-struct Table<T>(Vec<T>);
+pub(super) struct Table<T>(Vec<T>);
 
 impl<T> Table<T> {
-	fn new(data: Vec<T>) -> Self {
+	pub(super) fn new(data: Vec<T>) -> Self {
 		Self(data)
 	}
 }
@@ -64,39 +64,55 @@ pub(crate) struct Matcher {
 	long: Table<u32>,
 	recent3: Table<[u32; 2]>,
 	generation: u32,
+	pub(crate) short_limit: usize,
 }
 
 // Call sites bound pos, so these unaligned loads stay inside x.
 #[inline(always)]
-fn word4(x: &[u8], pos: usize) -> u32 {
+pub(super) fn word4(x: &[u8], pos: usize) -> u32 {
 	unsafe { x.as_ptr().add(pos).cast::<u32>().read_unaligned().to_le() }
 }
 
 #[inline(always)]
-fn word8(x: &[u8], pos: usize) -> u64 {
+pub(super) fn word8(x: &[u8], pos: usize) -> u64 {
 	unsafe { x.as_ptr().add(pos).cast::<u64>().read_unaligned().to_le() }
 }
 
 #[inline]
-fn hash4(x: u32) -> usize {
+pub(super) fn hash4(x: u32) -> usize {
 	(x.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize
 }
 
 #[inline]
-fn hash3(x: u32) -> usize {
+pub(super) fn hash3(x: u32) -> usize {
 	(x.wrapping_mul(0x1e35_a7bd) >> (32 - HASH3_BITS)) as usize
 }
 
 #[inline]
-fn hash8(x: u64) -> usize {
+pub(super) fn hash8(x: u64) -> usize {
 	(x.wrapping_mul(0xcf1b_bcdc_b7a5_6463) >> (64 - HASH_BITS)) as usize
 }
 
 #[inline(always)]
-fn match_length(x: &[u8], cur: usize, old: usize, max_len: usize) -> usize {
+pub(super) fn match_length(x: &[u8], cur: usize, old: usize, max_len: usize) -> usize {
 	let ptr = x.as_ptr();
 	let mut len = 4usize;
 	unsafe {
+        // SSE2 is baseline on x86_64. Compare sixteen bytes at a time
+        // without changing the exact first-mismatch result.
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
+            while len + 16 <= max_len {
+                let a = _mm_loadu_si128(ptr.add(cur + len).cast::<__m128i>());
+                let b = _mm_loadu_si128(ptr.add(old + len).cast::<__m128i>());
+                let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u32;
+                if mask != 0xffff {
+                    return len + mask.trailing_ones() as usize;
+                }
+                len += 16;
+            }
+        }
 		while len + 8 <= max_len {
 			let diff = ptr.add(cur + len).cast::<u64>().read_unaligned().to_le()
 				^ ptr.add(old + len).cast::<u64>().read_unaligned().to_le();
@@ -114,7 +130,7 @@ fn match_length(x: &[u8], cur: usize, old: usize, max_len: usize) -> usize {
 
 // Callers ensure `old < cur`, `cur - old <= WINDOW`, and `cur + 4 <= x.len()`.
 #[inline(always)]
-fn probe_at(x: &[u8], cur: usize, old: usize, seed: u32, best: &mut Match) {
+pub(super) fn probe_at(x: &[u8], cur: usize, old: usize, seed: u32, best: &mut Match) {
 	if word4(x, old) != seed {
 		return;
 	}
@@ -146,7 +162,7 @@ fn probe_chain_at(x: &[u8], cur: usize, old: usize, distance: usize, seed: u32, 
 
 // Skip-path probe: the caller only uses len and dist, never the saving.
 #[inline(always)]
-fn probe_skip(x: &[u8], cur: usize, old: usize, seed: u32) -> Match {
+pub(super) fn probe_skip(x: &[u8], cur: usize, old: usize, seed: u32) -> Match {
 	if word4(x, old) != seed {
 		return Match::default();
 	}
@@ -156,9 +172,13 @@ fn probe_skip(x: &[u8], cur: usize, old: usize, seed: u32) -> Match {
 }
 
 #[inline(always)]
-fn probe3(x: &[u8], cur: usize, prev: u32, seed3: u32, best: &mut Match) -> bool {
+pub(super) fn probe3(x: &[u8], cur: usize, prev: u32, seed3: u32, best: &mut Match) -> bool {
+	probe3_limit(x,cur,prev,seed3,64,best)
+}
+#[inline(always)]
+pub(super) fn probe3_limit(x: &[u8], cur: usize, prev: u32, seed3: u32, limit: usize, best: &mut Match) -> bool {
 	let old = prev as usize;
-	if old >= cur || cur - old > 64 || (word4(x, old) & 0x00ff_ffff) != seed3 {
+	if old >= cur || cur - old > limit || (word4(x, old) & 0x00ff_ffff) != seed3 {
 		return false;
 	}
 	let distance = cur - old;
@@ -177,6 +197,7 @@ impl Matcher {
 			long: Table::new(vec![0; HASH_SIZE]),
 			recent3: Table::new(vec![[0; 2]; HASH3_SIZE]),
 			generation: 0,
+			short_limit: 64,
 		}
 	}
 
@@ -272,8 +293,8 @@ impl Matcher {
 		}
 		if best.saving < 8 {
 			let seed3 = seed & 0x00ff_ffff;
-			if !probe3(x, pos, self.unpack(old3[0]), seed3, &mut best) {
-				probe3(x, pos, self.unpack(old3[1]), seed3, &mut best);
+			if !probe3_limit(x, pos, self.unpack(old3[0]), seed3, self.short_limit, &mut best) {
+				probe3_limit(x, pos, self.unpack(old3[1]), seed3, self.short_limit, &mut best);
 			}
 		}
 		best
@@ -316,8 +337,8 @@ impl Matcher {
 		if best.saving < 8 {
 			let seed3 = seed & 0x00ff_ffff;
 			let slots = self.recent3[hash3(seed3)];
-			if !probe3(x, pos, self.unpack(slots[0]), seed3, &mut best) {
-				probe3(x, pos, self.unpack(slots[1]), seed3, &mut best);
+			if !probe3_limit(x, pos, self.unpack(slots[0]), seed3, self.short_limit, &mut best) {
+				probe3_limit(x, pos, self.unpack(slots[1]), seed3, self.short_limit, &mut best);
 			}
 		}
 		best
@@ -334,10 +355,17 @@ impl Matcher {
 		let old3 = self.recent3[h3];
 		self.recent3[h3] = [self.pack(pos), old3[0]];
 		let old = prev as usize;
-		if old < pos && pos - old <= WINDOW {
+		let mut hit = if old < pos && pos - old <= WINDOW {
 			probe_skip(x, pos, old, seed)
 		} else {
 			Match::default()
+		};
+		if hit.len < 4 && self.short_limit > 64 {
+			let seed3=seed & 0xffffff;
+			if !probe3_limit(x,pos,self.unpack(old3[0]),seed3,self.short_limit,&mut hit) {
+				probe3_limit(x,pos,self.unpack(old3[1]),seed3,self.short_limit,&mut hit);
+			}
 		}
+		hit
 	}
 }
