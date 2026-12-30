@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-30
+
+### Changed
+
+- Tuned the native DEFLATE decoder for higher throughput:
+  - 8-bit literal blocks skip the 12-bit step table and use direct 9-bit
+    literal tables.
+  - 512-entry literal pair tables decode up to seven literals per bit refill.
+  - Dedicated exact copy path for non-overlapping 258-byte matches.
+  - Cached fixed-Huffman and distance-code tables across blocks.
+  - Incremental 128 KiB decoding continues directly in caller output once the
+    32 KiB history is filled.
+- Documented crates.io installation and docs.rs links; added crate metadata
+  (`keywords`, `categories`, `documentation`).
+
+### Removed
+
+- Unused prototype decoder helpers; the crate builds without dead-code
+  suppression.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
@@ -52,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation, architecture notes, and a test suite covering DEFLATE output,
   compatibility with flate2 and Python's zlib, and the library API.
 
-[Unreleased]: https://github.com/X3r0Day/ffzip-rs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/X3r0Day/ffzip-rs/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/X3r0Day/ffzip-rs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/X3r0Day/ffzip-rs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/X3r0Day/ffzip-rs/releases/tag/v0.1.0
