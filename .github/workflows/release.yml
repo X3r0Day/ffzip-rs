@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo +stable test --locked
+      - run: cargo +stable test --locked --no-default-features --lib --test deflate_api
+      - run: cargo +stable doc --locked --no-deps
+
+  publish-crates:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag matches Cargo.toml version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$tag" != "$crate" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${crate}"
+            exit 1
+          fi
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if curl -fsS -A "ffzip-rs-release-workflow" \
+            "https://crates.io/api/v1/crates/ffzip-rs/${version}" >/dev/null 2>&1; then
+            echo "ffzip-rs ${version} is already published; skipping cargo publish"
+          else
+            cargo publish --locked --token "${CARGO_REGISTRY_TOKEN}"
+          fi
+
+  github-release:
+    needs: [test, publish-crates]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build source archives
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="ffzip-rs-${version}/" \
+            -o "dist/ffzip-rs-${version}.tar.gz" "${GITHUB_REF_NAME}"
+          git archive --format=zip --prefix="ffzip-rs-${version}/" \
+            -o "dist/ffzip-rs-${version}.zip" "${GITHUB_REF_NAME}"
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          notes="docs/releases/${TAG}.md"
+          if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            if [ -f "${notes}" ]; then
+              gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+                --title "ffzip-rs ${version}" --notes-file "${notes}"
+            else
+              gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+                --title "ffzip-rs ${version}" --generate-notes
+            fi
+          fi
+          gh release upload "${TAG}" \
+            "dist/ffzip-rs-${version}.tar.gz" \
+            "dist/ffzip-rs-${version}.zip" \
+            --repo "${GITHUB_REPOSITORY}" --clobber
