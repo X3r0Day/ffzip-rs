@@ -6,7 +6,9 @@ description = "Native Rust DEFLATE compression and parallel ZIP archives"
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/X3r0Day/ffzip-rs"
-documentation = "https://x3r0day.github.io/ffzip-rs/"
+documentation = "https://docs.rs/ffzip-rs"
+keywords = ["deflate", "zip", "compression", "gzip", "zlib"]
+categories = ["compression"]
 
 [features]
 default = ["zip"]

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/ffzip-banner-fz.png" alt="ffzip-rs banner" width="100%">
+  <img src="https://raw.githubusercontent.com/X3r0Day/ffzip-rs/master/assets/ffzip-banner-fz.png" alt="ffzip-rs banner" width="100%">
 </p>
 
 <h1 align="center">ffzip-rs</h1>
@@ -9,8 +9,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/X3r0Day/ffzip-rs/releases">
-    <img src="https://img.shields.io/badge/version-0.2.0-blue.svg" alt="Version 0.2.0" />
+  <a href="https://crates.io/crates/ffzip-rs">
+    <img src="https://img.shields.io/crates/v/ffzip-rs.svg" alt="crates.io version" />
+  </a>
+  <a href="https://docs.rs/ffzip-rs">
+    <img src="https://img.shields.io/docsrs/ffzip-rs.svg" alt="docs.rs documentation" />
   </a>
   <a href="https://github.com/X3r0Day/ffzip-rs/actions/workflows/ci.yml">
     <img src="https://github.com/X3r0Day/ffzip-rs/actions/workflows/ci.yml/badge.svg" alt="Tests" />
@@ -25,7 +28,6 @@
     <img src="https://img.shields.io/badge/rust-stable%20%C2%B7%20edition%202024-orange.svg" alt="Rust: stable, edition 2024" />
   </a>
   <img src="https://img.shields.io/badge/interface-library-informational.svg" alt="Interface: library" />
-  <img src="https://img.shields.io/badge/status-pre--1.0-lightgrey.svg" alt="Status: pre-1.0" />
 </p>
 
 `ffzip-rs` is a Rust library for DEFLATE compression and ZIP archives. Both
@@ -89,23 +91,40 @@ bounded, and compressed output is independent of read and write sizes.
 
 ## Quick start
 
-`ffzip-rs` is not published on crates.io yet. Add it from Git:
+Install from crates.io:
+
+```sh
+cargo add ffzip-rs
+```
+
+Or add it directly to `Cargo.toml`:
+
+```toml
+[dependencies]
+ffzip-rs = "0.2.0"
+```
+
+The crate requires a stable Rust toolchain with edition 2024 support (Rust 1.85
+or newer) and has no narrower `rust-version` declared. Enable release optimization
+when benchmarking or distributing a consumer application.
+
+For raw DEFLATE, zlib, and gzip without ZIP archive handling, disable default
+features (`cargo add ffzip-rs --no-default-features` or
+`ffzip-rs = { version = "0.2.0", default-features = false }`).
+
+The API reference is published on [docs.rs](https://docs.rs/ffzip-rs), with the
+module-level guides and examples in the crate documentation. You can also depend
+on a Git checkout or a local copy:
 
 ```toml
 [dependencies]
 ffzip-rs = { git = "https://github.com/X3r0Day/ffzip-rs" }
 ```
 
-Or reference a local checkout:
-
 ```toml
 [dependencies]
 ffzip-rs = { path = "../ffzip-rs" }
 ```
-
-The crate requires a stable Rust toolchain with edition 2024 support (Rust 1.85
-or newer) and has no narrower `rust-version` declared. Enable release optimization
-when benchmarking or distributing a consumer application.
 
 Compress and decompress bytes in any of the three stream formats:
 
@@ -825,9 +844,11 @@ contribution guidelines and [AGENTS.md](AGENTS.md) for a repository guide.
 ## Project links
 
 - **Repository:** <https://github.com/X3r0Day/ffzip-rs>
+- **crates.io:** <https://crates.io/crates/ffzip-rs>
+- **Documentation (docs.rs):** <https://docs.rs/ffzip-rs>
+- **API reference:** <https://docs.rs/ffzip-rs/latest/ffzip_rs/>
+- **GitHub Pages docs:** <https://x3r0day.github.io/ffzip-rs/>
 - **Issues:** <https://github.com/X3r0Day/ffzip-rs/issues>
-- **API reference:** <https://x3r0day.github.io/ffzip-rs/ffzip_rs/>
-- **Documentation:** <https://x3r0day.github.io/ffzip-rs/>
 - **Command-line interface:** [ffzip-tools](https://github.com/X3r0Day/ffzip-tools)
 - [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md)
