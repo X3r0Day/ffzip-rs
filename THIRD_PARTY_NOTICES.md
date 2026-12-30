@@ -8,6 +8,7 @@ below. Version numbers reflect the locked dependency set in `Cargo.lock`.
 
 | Crate | Version | License | Source |
 |---|---|---|---|
+| `adler32furious` | 0.1.2 | MIT OR Apache-2.0 | <https://crates.io/crates/adler32furious> |
 | `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | <https://github.com/srijs/rust-crc32fast> |
 | `tempfile` (optional, `zip` feature) | 3.27.0 | MIT OR Apache-2.0 | <https://github.com/Stebalien/tempfile> |
 

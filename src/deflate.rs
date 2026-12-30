@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-pub use crate::stream::DecoderReader;
+pub use crate::stream::{DecoderReader, DeflateWriter};
 use std::io::{self, Read, Write};
 
 use crate::codec::inflate::{self, IncrementalDecoder};
@@ -1312,10 +1312,53 @@ impl Decompressor {
 /// limit. Rejects truncated streams and trailing data; concatenated gzip
 /// members are not accepted by this convenience function.
 pub fn decompress(input: &[u8], format: Format, max_output: u64) -> Result<Vec<u8>, Error> {
-    let initial = max_output.min(64 << 20) as usize;
-    let mut out = Vec::with_capacity(initial);
-    decompress_reader(input, &mut out, format, max_output)?;
-    Ok(out)
+    let limit = max_output.min(usize::MAX as u64) as usize;
+    let heuristic = input.len().saturating_mul(4).max(64 * 1024);
+    let mut cap = limit.min(heuristic).min(64 << 20).max(1);
+    let mut out = vec![0u8; cap];
+    let mut decoder = Inflate::new(format);
+    let mut in_pos = 0usize;
+    let mut produced = 0usize;
+    loop {
+        if produced == cap {
+            if produced as u64 >= max_output {
+                return Err(Error::OutputLimitExceeded { limit: max_output });
+            }
+            let next = cap.saturating_mul(2).max(cap + 1);
+            let next = next.min(limit.max(1));
+            if next <= cap {
+                return Err(Error::OutputLimitExceeded { limit: max_output });
+            }
+            out.resize(next, 0);
+            cap = next;
+        }
+        let (_, p) = decoder.decompress_with_progress(
+            &input[in_pos..],
+            &mut out[produced..cap],
+            InflateFlush::NoFlush,
+        )?;
+        in_pos += p.consumed;
+        produced += p.produced;
+        if produced as u64 > max_output {
+            return Err(Error::OutputLimitExceeded { limit: max_output });
+        }
+        if p.finished {
+            if in_pos != input.len() {
+                return Err(Error::TrailingData);
+            }
+            out.truncate(produced);
+            return Ok(out);
+        }
+        if p.consumed == 0 && p.produced == 0 {
+            if produced == cap && (produced as u64) < max_output {
+                continue;
+            }
+            if in_pos == input.len() {
+                return Err(Error::Truncated);
+            }
+            return Err(Error::InvalidData(InflateError::DataError));
+        }
+    }
 }
 
 /// Decode exactly one stream from a reader to a writer with bounded buffers

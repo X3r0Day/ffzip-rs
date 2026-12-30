@@ -16,10 +16,12 @@ development dependency only.
 
 ## Layout
 
-- `src/deflate.rs` — public DEFLATE, zlib, and gzip API, framing, and checksums.
+- `src/deflate.rs` — public DEFLATE, zlib, and gzip API, framing, checksums,
+  and streaming types (`Inflate`, `Deflate`, flush/status enums).
+- `src/stream.rs` — `DecoderReader` and `DeflateWriter` streaming adapters.
 - `src/codec/inflate.rs` — native portable raw DEFLATE decoder (one-shot and
   incremental).
-- `src/codec/adler32.rs` — portable Adler-32 for zlib framing.
+- `src/codec/adler32.rs` — Adler-32 for zlib framing.
 - `src/codec/` — internal encoder, matcher, Huffman, and strategy code.
 - `src/handlers/` — ZIP archive worker, format, and I/O handling.
 - `src/how_it_works.rs` — architecture documentation and chunk index.

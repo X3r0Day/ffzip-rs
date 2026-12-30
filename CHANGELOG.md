@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Native zlib-style streaming API:
+  - `Inflate`, `InflateFlush` (`NoFlush`, `SyncFlush`, `Finish`, `Block`,
+    `Trees`), `Status`, and per-call progress for pause/stop/resume decoding.
+  - `Deflate` / `StreamEncoder`, `DeflateFlush` (`NoFlush`, `PartialFlush`,
+    `SyncFlush`, `FullFlush`, `Finish`, `Block`) with a persistent 32 KiB match
+    window and zlib-compatible flush markers.
+  - `DecoderReader` lazy bounded-memory `Read` adapter and `DeflateWriter`
+    stateful `Write` adapter with explicit flush modes.
+- Faster zlib framing checksums via `adler32furious` (portable runtime
+  dispatch with scalar fallback).
+- Faster one-shot `decompress()` path that decodes directly into the output
+  buffer and avoids reader chunk copies.
+
+### Fixed
+
+- Zero-output-capacity decode calls no longer let raw lookahead swallow
+  zlib/gzip trailer bytes before stream completion.
+
 ## [0.2.1] - 2026-12-30
 
 ### Changed
@@ -73,6 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compatibility with flate2 and Python's zlib, and the library API.
 
 [Unreleased]: https://github.com/X3r0Day/ffzip-rs/compare/v0.2.1...HEAD
+
 [0.2.1]: https://github.com/X3r0Day/ffzip-rs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/X3r0Day/ffzip-rs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/X3r0Day/ffzip-rs/releases/tag/v0.1.0

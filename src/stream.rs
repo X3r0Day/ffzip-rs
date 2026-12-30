@@ -6,9 +6,12 @@
 //! trailers before reporting EOF, and leaves any read-ahead bytes available
 //! through [`DecoderReader::unconsumed`] / [`DecoderReader::into_parts`].
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
-use crate::deflate::{Decompressor, Error as DeflateError, Format, StreamStats};
+use crate::deflate::{
+    CompressionLevel, Deflate, DeflateFlush, Decompressor, Error as DeflateError, Format, Status,
+    StreamStats,
+};
 
 const DEFAULT_INPUT_CAPACITY: usize = 16 * 1024;
 
@@ -245,5 +248,179 @@ fn map_error(error: DeflateError) -> io::Error {
             io::Error::other(format!("decompressed output exceeds {limit} bytes"))
         }
         other => io::Error::other(other),
+    }
+}
+
+/// A `Write` adapter over the stateful streaming encoder.
+///
+/// Unlike [`EncoderWriter`](crate::deflate::EncoderWriter), which encodes
+/// independent 1 MiB chunks, this writer keeps the 32 KiB match window across
+/// calls and exposes every [`DeflateFlush`] mode through
+/// [`flush_with`](Self::flush_with). [`Write::flush`] maps to
+/// [`DeflateFlush::SyncFlush`].
+pub struct DeflateWriter<W: Write> {
+    inner: W,
+    encoder: Deflate,
+    scratch: Vec<u8>,
+    failed: bool,
+    finished: bool,
+}
+
+impl<W: Write> DeflateWriter<W> {
+    /// Create a streaming writer. The format header is emitted on the first
+    /// write or flush.
+    pub fn new(inner: W, level: CompressionLevel, format: Format) -> Self {
+        Self {
+            inner,
+            encoder: Deflate::new(format, level),
+            scratch: vec![0u8; 64 * 1024],
+            failed: false,
+            finished: false,
+        }
+    }
+
+    /// Return the configured stream format.
+    pub fn format(&self) -> Format {
+        self.encoder.format()
+    }
+
+    /// Return the configured compression level.
+    pub fn level(&self) -> CompressionLevel {
+        self.encoder.level()
+    }
+
+    /// Total input bytes consumed by the encoder.
+    pub fn total_in(&self) -> u64 {
+        self.encoder.total_in()
+    }
+
+    /// Total compressed bytes delivered to the inner writer.
+    pub fn total_out(&self) -> u64 {
+        self.encoder.total_out()
+    }
+
+    /// True after `DeflateFlush::Finish` or [`finish`](Self::finish) completed.
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Reset for a new stream, retaining allocations. Any stream state not yet
+    /// delivered to the inner writer is discarded.
+    pub fn reset(&mut self) {
+        self.encoder.reset();
+        self.failed = false;
+        self.finished = false;
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.failed {
+            Err(io::Error::other(
+                "deflate writer cannot resume after an output error",
+            ))
+        } else if self.finished {
+            Err(io::Error::other("deflate writer has already finished"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn drain(&mut self, before_out: u64) -> io::Result<usize> {
+        let produced = (self.encoder.total_out() - before_out) as usize;
+        if produced > 0 && let Err(error) = self.inner.write_all(&self.scratch[..produced]) {
+            self.failed = true;
+            return Err(error);
+        }
+        Ok(produced)
+    }
+
+    /// Apply an explicit flush mode. Returns the encoder [`Status`]; only
+    /// `DeflateFlush::Finish` returns `Status::StreamEnd`. All produced bytes
+    /// are written to the inner writer before returning, and the inner writer
+    /// is flushed for every mode except `NoFlush`.
+    pub fn flush_with(&mut self, flush: DeflateFlush) -> io::Result<Status> {
+        self.check()?;
+        if flush == DeflateFlush::NoFlush {
+            return Ok(Status::Ok);
+        }
+        loop {
+            let before_out = self.encoder.total_out();
+            let status = self
+                .encoder
+                .compress(&[], &mut self.scratch, flush)
+                .map_err(map_encoder_error)?;
+            let produced = self.drain(before_out)?;
+            if status != Status::BufError {
+                if status == Status::StreamEnd {
+                    self.finished = true;
+                }
+                if let Err(error) = flush_sink(&mut self.inner) {
+                    self.failed = true;
+                    return Err(error);
+                }
+                return Ok(status);
+            }
+            if produced == 0 {
+                return Err(io::Error::other("deflate flush made no progress"));
+            }
+        }
+    }
+
+    /// Finish the stream, flush the inner writer, and return it.
+    pub fn finish(mut self) -> io::Result<W> {
+        if !self.finished {
+            self.flush_with(DeflateFlush::Finish)?;
+        }
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for DeflateWriter<W> {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        if input.is_empty() {
+            return Ok(0);
+        }
+        let mut consumed = 0usize;
+        while consumed < input.len() {
+            let before_in = self.encoder.total_in();
+            let before_out = self.encoder.total_out();
+            let status = self
+                .encoder
+                .compress(&input[consumed..], &mut self.scratch, DeflateFlush::NoFlush)
+                .map_err(map_encoder_error)?;
+            let din = (self.encoder.total_in() - before_in) as usize;
+            let produced = self.drain(before_out)?;
+            consumed += din;
+            if consumed == input.len() && status != Status::BufError {
+                break;
+            }
+            if din == 0 && produced == 0 {
+                return Err(io::Error::other("deflate writer stalled"));
+            }
+        }
+        Ok(consumed)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_with(DeflateFlush::SyncFlush).map(|_| ())
+    }
+}
+
+fn map_encoder_error(error: DeflateError) -> io::Error {
+    match error {
+        DeflateError::Io(e) => e,
+        DeflateError::InvalidLevel(level) => {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid level {level}"))
+        }
+        other => io::Error::other(other),
+    }
+}
+
+fn flush_sink(out: &mut impl Write) -> io::Result<()> {
+    loop {
+        match out.flush() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
     }
 }

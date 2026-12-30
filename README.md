@@ -62,14 +62,21 @@ bounded, and compressed output is independent of read and write sizes.
   integrity trailers (Adler-32 for zlib, CRC-32 and input size for gzip), and
   compression levels `0` (stored) through `9` (default `6`).
 - **Native decoder, no runtime `flate2` or `zlib-rs`.** Compression and
-  decompression are implemented in portable Rust with no architecture-specific
-  intrinsics or CPU dispatch. `flate2` and `zlib-rs` appear only as development
-  dependencies for compatibility tests and benchmarks.
+  decompression are implemented in this crate. The codec core is portable Rust
+  with no architecture-specific intrinsics; Adler-32 and CRC-32 use
+  runtime-selected implementations with portable fallbacks. `flate2` and
+  `zlib-rs` appear only as development dependencies for compatibility tests and
+  benchmarks.
 - **Reusable, bounded-memory streaming.** `Compressor` retains its matching and
   token buffers across calls; `compress_reader`, `compress_to`, `EncoderWriter`,
   `Decompressor`, and `decompress_reader` operate in 1 MiB chunks and fixed
   decode buffers. `compress_chunk` exposes the same encoder for parallelizing
   independent chunks.
+- **zlib-style streaming and flush modes.** `Inflate` / `InflateFlush` and
+  `Deflate` / `DeflateFlush` provide pause, stop, resume, and `NoFlush` /
+  `PartialFlush` / `SyncFlush` / `FullFlush` / `Block` / `Finish` / `Trees` /
+  `SyncFlush` semantics with persistent 32 KiB history, plus `DecoderReader` and
+  `DeflateWriter` I/O adapters.
 - **Deterministic output.** Stream bytes do not depend on reader read sizes or
   writer write sizes; ZIP archive bytes do not depend on worker count.
 - **Explicit bounds and validation on decode.** `decompress` and
@@ -229,6 +236,57 @@ fn main() -> Result<(), Error> {
 ```
 
 ## Streaming
+
+### zlib-style streaming, flush, stop, and resume
+
+The low-level streaming API mirrors zlib's incremental contract without a
+`zlib-rs` dependency:
+
+- **`Inflate`** with `InflateFlush::{NoFlush, SyncFlush, Finish, Block, Trees}`
+  and `Status::{Ok, BufError, StreamEnd}`. `decompress(input, output, flush)`
+  consumes/produces arbitrary chunk sizes, pauses mid-symbol or mid-match, and
+  resumes with exact `Progress` counts; `decompress_with_progress` and
+  `last_progress` expose per-call `consumed`/`produced`.
+- **`Deflate`** (alias `StreamEncoder`) with `DeflateFlush::{NoFlush,
+  PartialFlush, SyncFlush, FullFlush, Finish, Block}`. It keeps a persistent
+  32 KiB match window across calls and flush points, emits zlib-compatible
+  flush markers, and returns `Status::BufError` when the output slice fills so
+  the call can be retried with the unconsumed input and a fresh output slice.
+- **`DecoderReader<R>`** is a lazy, bounded-memory `Read` adapter with
+  `unconsumed()` / `into_parts()` for stopping and recovering read-ahead.
+- **`DeflateWriter<W>`** is a stateful `Write` adapter with
+  `flush_with(DeflateFlush)`; `Write::flush` maps to `SyncFlush`.
+
+```rust
+use ffzip_rs::deflate::{
+    CompressionLevel, Deflate, DeflateFlush, Format, Inflate, InflateFlush, Status,
+};
+
+fn main() -> Result<(), ffzip_rs::deflate::Error> {
+    let mut encoder = Deflate::new(Format::Gzip, CompressionLevel::DEFAULT);
+    let mut wire = vec![0u8; 4096];
+
+    let before = encoder.total_out();
+    encoder.compress(b"first message", &mut wire, DeflateFlush::SyncFlush)?;
+    let flushed = &wire[..(encoder.total_out() - before) as usize];
+
+    // The flushed bytes are immediately decodable while the stream stays open.
+    let mut decoder = Inflate::new(Format::Gzip);
+    let mut part = vec![0u8; 1024];
+    let (status, progress) =
+        decoder.decompress_with_progress(flushed, &mut part, InflateFlush::SyncFlush)?;
+    assert_eq!(status, Status::Ok);
+    assert_eq!(&part[..progress.produced], b"first message");
+    Ok(())
+}
+```
+
+The `DeflateFlush` modes follow zlib's definitions: `SyncFlush` finishes the
+current block, byte-aligns, and emits an empty stored block (`00 00 ff ff`) while
+preserving match history; `FullFlush` also resets history; `PartialFlush` adds
+an empty fixed-codes block without byte alignment; `Block` ends a block without
+padding; `Finish` emits the final block and trailer and returns `StreamEnd`.
+`InflateFlush::Block` / `Trees` stop at exact block or block-header boundaries.
 
 ### Reader and writer helpers
 
@@ -659,7 +717,8 @@ available and skipped otherwise.
 | Output limit | Mandatory for `decompress` and `decompress_reader` |
 | Preset dictionaries | Not supported |
 | Concatenated gzip members | Not supported by the convenience decoding API |
-| Incremental decoding | `Decompressor::decode`, including streams whose backreferences cross block boundaries |
+| Incremental decoding | `Decompressor::decode`, `Inflate` with `InflateFlush`, including streams whose backreferences cross block boundaries |
+| Streaming flush modes | `Deflate` / `DeflateWriter` support `NoFlush`, `PartialFlush`, `SyncFlush`, `FullFlush`, `Block`, `Finish`; `EncoderWriter` keeps legacy chunked flush behavior |
 | ZIP formats | Store (method 0), DEFLATE (method 8), ZIP64 |
 | ZIP encryption / multi-disk | Not supported |
 | ZIP streaming API | Not provided; archive creation and extraction operate on filesystem paths |
@@ -671,11 +730,12 @@ Additional notes:
 - `decompress_reader` checks for EOF after the stream trailer. On a long-lived
   connection, bound the reader with `Read::take` or use `Decompressor::decode` and
   retain unused input.
-- Explicit flushes reset matching history and may reduce compression ratio; this is
-  bounded-memory chunked streaming, not zlib's persistent compression state across
-  flushes.
-- `EncoderWriter::finish()` must be called to emit the final block and trailer;
-  dropping an unfinished writer does not finalize the stream.
+- Legacy `EncoderWriter` flushes reset matching history and may reduce the
+  compression ratio. For zlib-style persistent history across flushes use
+  `Deflate` / `DeflateWriter`.
+- `EncoderWriter::finish()` and `DeflateWriter::finish()` must be called to emit
+  the final block and trailer; dropping an unfinished writer does not finalize
+  the stream.
 - `flate2` (and its `zlib-rs` backend) is a development dependency only, used
   in compatibility tests and the legacy benchmark; the runtime graph contains
   neither.

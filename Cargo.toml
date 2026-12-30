@@ -15,6 +15,7 @@ default = ["zip"]
 zip = ["dep:tempfile"]
 
 [dependencies]
+adler32furious = "=0.1.2"
 crc32fast = "=1.5.6"
 tempfile = { version = "=3.27.0", optional = true }
 
