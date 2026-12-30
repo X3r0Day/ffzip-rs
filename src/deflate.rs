@@ -1322,7 +1322,35 @@ pub fn decompress(input: &[u8], format: Format, max_output: u64) -> Result<Vec<u
     loop {
         if produced == cap {
             if produced as u64 >= max_output {
-                return Err(Error::OutputLimitExceeded { limit: max_output });
+                // Output is full at the caller's limit. Probe with a one-byte
+                // scratch buffer so the decoder can consume a final EOB and
+                // trailer without exceeding the limit; any extra decoded byte
+                // is an actual limit violation.
+                let mut scratch = [0u8; 1];
+                loop {
+                    let (_, p) = decoder.decompress_with_progress(
+                        &input[in_pos..],
+                        &mut scratch,
+                        InflateFlush::NoFlush,
+                    )?;
+                    in_pos += p.consumed;
+                    if p.produced > 0 {
+                        return Err(Error::OutputLimitExceeded { limit: max_output });
+                    }
+                    if p.finished {
+                        if in_pos != input.len() {
+                            return Err(Error::TrailingData);
+                        }
+                        out.truncate(produced);
+                        return Ok(out);
+                    }
+                    if p.consumed == 0 && p.produced == 0 {
+                        if in_pos == input.len() {
+                            return Err(Error::Truncated);
+                        }
+                        return Err(Error::InvalidData(InflateError::DataError));
+                    }
+                }
             }
             let next = cap.saturating_mul(2).max(cap + 1);
             let next = next.min(limit.max(1));
