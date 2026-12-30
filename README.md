@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/ffzip-banner-fz.png" alt="ffzip-rs banner" width="100%">
+</p>
+
 <h1 align="center">ffzip-rs</h1>
 
 <p align="center">
