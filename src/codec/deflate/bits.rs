@@ -56,6 +56,27 @@ impl Bits {
 		}
 	}
 
+	pub(crate) fn offset(&self) -> u8 {
+		self.used
+	}
+
+	/// Move complete bytes out while preserving any partial byte for the next block.
+	pub(crate) fn drain_bytes(&mut self, out: &mut Vec<u8>) {
+		out.extend_from_slice(&self.bytes);
+		self.bytes.clear();
+	}
+
+	/// Flush any final partial byte with zero padding and reset the bit state.
+	pub(crate) fn finish_into(&mut self, out: &mut Vec<u8>) {
+		out.extend_from_slice(&self.bytes);
+		self.bytes.clear();
+		if self.used != 0 {
+			out.push(self.bits as u8);
+			self.bits = 0;
+			self.used = 0;
+		}
+	}
+
 	pub(crate) fn put_raw(&mut self, data: &[u8]) {
 		debug_assert_eq!(self.used, 0);
 		debug_assert_eq!(self.bits, 0);

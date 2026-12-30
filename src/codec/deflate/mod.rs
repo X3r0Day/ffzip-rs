@@ -3,8 +3,8 @@ mod fast_lengths;
 pub(crate) mod format;
 mod huffman;
 
-pub(crate) use huffman::{StoredRange, encode_blocks, encode_mixed, stored_blocks};
-use bits::Bits;
+pub(crate) use bits::Bits;
+pub(crate) use huffman::{StoredRange, emit_stored_stream, emit_stream_blocks, encode_blocks, encode_mixed, stored_blocks};
 
 const END: usize = 256;
 const MAX_MATCH: usize = 258;

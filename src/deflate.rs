@@ -5,10 +5,14 @@
 //! [`Decompressor`] for incremental decoding.
 
 use std::fmt;
+
+pub use crate::stream::DecoderReader;
 use std::io::{self, Read, Write};
 
 use crate::codec::inflate::{self, IncrementalDecoder};
-use crate::codec::{Encoder, stored_blocks};
+use crate::codec::{
+    Bits, Encoder, StoredRange, emit_stored_stream, emit_stream_blocks, stored_blocks,
+};
 
 /// Maximum input size for one independently encoded DEFLATE chunk.
 pub const CHUNK_SIZE: usize = 1 << 20;
@@ -387,6 +391,302 @@ impl Frame {
     }
 }
 
+const WINDOW: usize = 32 * 1024;
+
+/// Stateful streaming DEFLATE encoder with a persistent 32 KiB match window.
+///
+/// Unlike [`Compressor`], which encodes independent 1 MiB chunks, `Deflate`
+/// retains match history across calls and flush modes until [`DeflateFlush::FullFlush`]
+/// or [`Deflate::reset`]. Input is buffered until a full internal block is
+/// available or a flush mode requests completion, so a single `Finish` call
+/// with at most [`CHUNK_SIZE`] bytes produces the same bytes as [`compress`].
+///
+/// Each `compress` call reports exactly how many input bytes it consumed and
+/// output bytes it produced through the slice lengths the caller advances.
+/// When `output` fills before the request completes, the method returns
+/// [`Status::BufError`] with all progress already made retained; call it again
+/// with the unconsumed input, a fresh output slice, and the same flush mode.
+/// After [`DeflateFlush::Finish`] returns [`Status::StreamEnd`], only
+/// [`Deflate::reset`] can make the encoder reusable.
+pub struct Deflate {
+    format: Format,
+    level: CompressionLevel,
+    frame: Frame,
+    header_done: bool,
+    bits: Bits,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    in_buf: Vec<u8>,
+    history: Vec<u8>,
+    encoder: Encoder,
+    tokens: Vec<u32>,
+    ranges: Vec<StoredRange>,
+    scratch: Vec<u8>,
+    total_in: u64,
+    total_out: u64,
+    finished: bool,
+    final_emitted: bool,
+    marker_emitted: bool,
+}
+
+/// Alias for [`Deflate`] for callers that prefer an explicit streaming name.
+pub type StreamEncoder = Deflate;
+
+impl Deflate {
+    /// Create a new streaming encoder for `format` and `level`.
+    pub fn new(format: Format, level: CompressionLevel) -> Self {
+        Self {
+            format,
+            level,
+            frame: Frame::new(format),
+            header_done: false,
+            bits: Bits::new(0),
+            out_buf: Vec::new(),
+            out_pos: 0,
+            in_buf: Vec::with_capacity(64 * 1024),
+            history: Vec::with_capacity(WINDOW),
+            encoder: Encoder::new(),
+            tokens: Vec::new(),
+            ranges: Vec::new(),
+            scratch: Vec::new(),
+            total_in: 0,
+            total_out: 0,
+            finished: false,
+            final_emitted: false,
+            marker_emitted: false,
+        }
+    }
+
+    /// Return the configured stream format.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// Return the configured compression level.
+    pub fn level(&self) -> CompressionLevel {
+        self.level
+    }
+
+    /// Reset for a new stream with the same format and level, retaining
+    /// allocated scratch memory.
+    pub fn reset(&mut self) {
+        self.frame = Frame::new(self.format);
+        self.header_done = false;
+        self.bits = Bits::new(0);
+        self.out_buf.clear();
+        self.out_pos = 0;
+        self.in_buf.clear();
+        self.history.clear();
+        self.tokens.clear();
+        self.ranges.clear();
+        self.scratch.clear();
+        self.total_in = 0;
+        self.total_out = 0;
+        self.finished = false;
+        self.final_emitted = false;
+        self.marker_emitted = false;
+    }
+
+    /// Total input bytes consumed since construction or reset.
+    pub fn total_in(&self) -> u64 {
+        self.total_in
+    }
+
+    /// Total output bytes produced to callers since construction or reset.
+    pub fn total_out(&self) -> u64 {
+        self.total_out
+    }
+
+    fn drain_output(&mut self, output: &mut [u8]) -> usize {
+        let avail = self.out_buf.len() - self.out_pos;
+        let n = avail.min(output.len());
+        if n != 0 {
+            output[..n].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + n]);
+            self.out_pos += n;
+            self.total_out += n as u64;
+            if self.out_pos == self.out_buf.len() {
+                self.out_buf.clear();
+                self.out_pos = 0;
+            }
+        }
+        n
+    }
+
+    fn update_history(&mut self) {
+        let input_len = self.in_buf.len();
+        if input_len >= WINDOW {
+            self.history.clear();
+            self.history
+                .extend_from_slice(&self.in_buf[input_len - WINDOW..]);
+        } else {
+            let excess = (self.history.len() + input_len).saturating_sub(WINDOW);
+            if excess != 0 {
+                self.history.drain(..excess);
+            }
+            self.history.extend_from_slice(&self.in_buf);
+        }
+    }
+
+    fn emit_pending(&mut self, last: bool) {
+        let level = self.level.get();
+        let input_len = self.in_buf.len();
+        if last
+            && self.history.is_empty()
+            && self.bits.offset() == 0
+            && input_len <= CHUNK_SIZE
+        {
+            let encoded = if level == 0 {
+                stored_blocks(&self.in_buf, true)
+            } else {
+                self.encoder.encode(&self.in_buf, true, level)
+            };
+            self.bits.drain_bytes(&mut self.out_buf);
+            self.out_buf.extend_from_slice(&encoded);
+        } else if level == 0 || input_len == 0 {
+            emit_stored_stream(&self.in_buf, last, &mut self.bits);
+            self.bits.drain_bytes(&mut self.out_buf);
+        } else {
+            let all_stored = self.encoder.tokenize_stream(
+                &self.history,
+                &self.in_buf,
+                level,
+                &mut self.scratch,
+                &mut self.tokens,
+                &mut self.ranges,
+            );
+            if all_stored {
+                emit_stored_stream(&self.in_buf, last, &mut self.bits);
+            } else {
+                emit_stream_blocks(
+                    &self.in_buf,
+                    &self.tokens,
+                    &self.ranges,
+                    last,
+                    &mut self.bits,
+                );
+            }
+            self.bits.drain_bytes(&mut self.out_buf);
+        }
+        self.update_history();
+        self.in_buf.clear();
+    }
+
+    /// Compress `input` into `output` using the requested flush mode.
+    ///
+    /// The return value is [`Status::Ok`] when all input was consumed and the
+    /// flush completed, [`Status::BufError`] when the output slice filled (or no
+    /// progress was possible) before the request completed, and
+    /// [`Status::StreamEnd`] once a finished stream and its trailer have been
+    /// delivered. On `BufError`, advance the caller's input and output slices by
+    /// the consumed/produced amounts inferred from the remaining slice lengths
+    /// and retry with the same flush mode.
+    ///
+    /// Calling `compress` after `StreamEnd` returns [`Error::Finished`].
+    pub fn compress(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        flush: DeflateFlush,
+    ) -> Result<Status, Error> {
+        if self.finished {
+            return Err(Error::Finished);
+        }
+        if self.final_emitted && !input.is_empty() {
+            return Err(Error::Finished);
+        }
+        if !self.header_done {
+            self.frame.write_header(&mut self.out_buf, self.level)?;
+            self.header_done = true;
+        }
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        loop {
+            if self.out_pos < self.out_buf.len() {
+                let n = self.drain_output(&mut output[out_pos..]);
+                out_pos += n;
+                if self.out_pos < self.out_buf.len() {
+                    return Ok(Status::BufError);
+                }
+            }
+            if self.final_emitted {
+                self.finished = true;
+                self.marker_emitted = false;
+                return Ok(Status::StreamEnd);
+            }
+            if in_pos < input.len() {
+                let max_pending = CHUNK_SIZE.saturating_sub(self.history.len());
+                if self.in_buf.len() >= max_pending {
+                    self.emit_pending(false);
+                    continue;
+                }
+                let room = max_pending - self.in_buf.len();
+                let take = room.min(input.len() - in_pos);
+                let chunk = &input[in_pos..in_pos + take];
+                self.frame.update(chunk);
+                self.in_buf.extend_from_slice(chunk);
+                in_pos += take;
+                self.total_in += take as u64;
+                self.marker_emitted = false;
+                continue;
+            }
+            match flush {
+                DeflateFlush::NoFlush => {
+                    self.marker_emitted = false;
+                    return Ok(Status::Ok);
+                }
+                DeflateFlush::Finish => {
+                    if !self.final_emitted {
+                        self.emit_pending(true);
+                        self.bits.finish_into(&mut self.out_buf);
+                        let frame = std::mem::replace(&mut self.frame, Frame::new(self.format));
+                        frame.write_trailer(&mut self.out_buf)?;
+                        self.final_emitted = true;
+                        self.marker_emitted = false;
+                        continue;
+                    }
+                }
+                DeflateFlush::PartialFlush
+                | DeflateFlush::SyncFlush
+                | DeflateFlush::FullFlush
+                | DeflateFlush::Block => {
+                    if !self.marker_emitted {
+                        if !self.in_buf.is_empty() {
+                            self.emit_pending(false);
+                        }
+                        match flush {
+                            DeflateFlush::PartialFlush => {
+                                self.bits.put(2, 3);
+                                self.bits.put(0, 7);
+                                self.bits.drain_bytes(&mut self.out_buf);
+                            }
+                            DeflateFlush::SyncFlush => {
+                                self.bits.put(0, 3);
+                                self.bits.align();
+                                self.bits.put_raw(&[0, 0, 0xff, 0xff]);
+                                self.bits.drain_bytes(&mut self.out_buf);
+                            }
+                            DeflateFlush::FullFlush => {
+                                self.bits.put(0, 3);
+                                self.bits.align();
+                                self.bits.put_raw(&[0, 0, 0xff, 0xff]);
+                                self.bits.drain_bytes(&mut self.out_buf);
+                                self.history.clear();
+                            }
+                            DeflateFlush::Block => {}
+                            _ => unreachable!(),
+                        }
+                        self.marker_emitted = true;
+                        continue;
+                    } else {
+                        self.marker_emitted = false;
+                        return Ok(Status::Ok);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A buffered compressor implementing `std::io::Write`.
 ///
 /// Writes of any size are assembled into 1 MiB chunks. [`Write::flush`] makes
@@ -481,6 +781,70 @@ pub struct Progress {
     pub finished: bool,
 }
 
+/// Flush mode for the stateful streaming encoder.
+///
+/// The modes follow zlib's `deflate` conventions while keeping FFZIP's
+/// portable bit writer and persistent 32 KiB match window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DeflateFlush {
+    /// Buffer input and emit complete blocks when the internal block fills.
+    #[default]
+    NoFlush,
+    /// Complete the current block and append an empty fixed-codes block (10 bits).
+    PartialFlush,
+    /// Complete the current block, byte-align, and append an empty stored block.
+    SyncFlush,
+    /// Like [`DeflateFlush::SyncFlush`], then reset match history and state.
+    FullFlush,
+    /// Finish the stream with a final block and format trailer.
+    Finish,
+    /// Complete the current block at a non-byte boundary without padding.
+    Block,
+}
+
+/// Result status of a streaming inflate call, matching zlib's `inflate`
+/// contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Progress was made, or the requested [flush](InflateFlush) stop point was
+    /// reached before the end of the stream. More input or output may be
+    /// needed.
+    Ok,
+    /// No forward progress is possible with the supplied input and output
+    /// buffers, or [`InflateFlush::Finish`] was requested before the stream
+    /// ended. This is not fatal: supply more input/output (or continue with
+    /// another flush) and call again.
+    BufError,
+    /// The final block and any zlib/gzip trailer were consumed and verified.
+    /// Later calls keep returning `StreamEnd` until [`Inflate::reset`].
+    StreamEnd,
+}
+
+/// Flush and stop-point request for [`Inflate::decompress`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InflateFlush {
+    /// Decode as much input as fits in the output buffer. Stop at input or
+    /// output exhaustion, or at stream end.
+    #[default]
+    NoFlush,
+    /// Like [`NoFlush`](Self::NoFlush), but a call with no forward progress
+    /// reports [`Status::BufError`] instead of [`Status::Ok`]. A complete
+    /// byte-aligned sync-flush point is consumed and reported as `Ok`.
+    SyncFlush,
+    /// Assert that no more input will be supplied. Returns
+    /// [`Status::StreamEnd`] only if the stream and trailer are complete;
+    /// otherwise returns [`Status::BufError`] even if progress was made.
+    Finish,
+    /// Stop after completing the current deflate block and before reading the
+    /// next block header. A call that starts exactly on a block boundary
+    /// advances past that boundary and stops at the following block end.
+    Block,
+    /// Like [`Block`](Self::Block), but also stop immediately after each
+    /// deflate block header (including dynamic code tables) and before
+    /// decoding that block's payload.
+    Trees,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecStage {
     Header,
@@ -489,10 +853,17 @@ enum DecStage {
     Done,
 }
 
-/// Stateful DEFLATE decoder backed by the native decoder. Accepts ordinary
-/// DEFLATE, zlib and gzip streams, including match history across arbitrary
-/// block boundaries.
-pub struct Decompressor {
+/// Stateful streaming decoder backed by the native portable decoder.
+///
+/// Accepts raw DEFLATE, zlib and gzip streams, including match history across
+/// arbitrary block boundaries. The call contract mirrors zlib's `inflate`:
+/// each [`decompress`](Inflate::decompress) call consumes a prefix of `input`
+/// and fills a prefix of `output`; advance both slices by the per-call
+/// [`Progress`] counts before calling again. Empty input or output slices are
+/// valid and allow arbitrary chunk boundaries, including mid-match pauses.
+/// Malformed data and checksum failures return [`Error`] and leave the decoder
+/// in a failed state until [`reset`](Inflate::reset).
+pub struct Inflate {
     format: Format,
     raw: IncrementalDecoder,
     stage: DecStage,
@@ -504,10 +875,13 @@ pub struct Decompressor {
     trailer_len: usize,
     total_in: u64,
     total_out: u64,
+    last_consumed: usize,
+    last_produced: usize,
     finished: bool,
+    failed: Option<InflateError>,
 }
-impl Decompressor {
-    /// Initialize the decoder for a single raw, zlib or gzip stream.
+impl Inflate {
+    /// Initialize a decoder for one raw, zlib or gzip stream.
     pub fn new(format: Format) -> Self {
         Self {
             format,
@@ -525,7 +899,10 @@ impl Decompressor {
             trailer_len: 0,
             total_in: 0,
             total_out: 0,
+            last_consumed: 0,
+            last_produced: 0,
             finished: false,
+            failed: None,
         }
     }
 
@@ -545,7 +922,20 @@ impl Decompressor {
         self.trailer_len = 0;
         self.total_in = 0;
         self.total_out = 0;
+        self.last_consumed = 0;
+        self.last_produced = 0;
         self.finished = false;
+        self.failed = None;
+    }
+
+    /// Return the framing format configured for this decoder.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// True once the final block and any trailer have been consumed.
+    pub fn is_finished(&self) -> bool {
+        self.finished
     }
 
     fn update_checksum(&mut self, data: &[u8]) {
@@ -652,49 +1042,140 @@ impl Decompressor {
         }
     }
 
-    /// Decode into caller-owned buffers. Inspect both counts and advance the
-    /// corresponding slices before calling again. If no progress is possible,
-    /// supply more input or output capacity. Reset after completion or errors.
-    pub fn decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
-        if self.finished {
-            return Err(Error::Finished);
+    fn fail(
+        &mut self,
+        in_pos: usize,
+        out_pos: usize,
+        error: Error,
+    ) -> Result<(Status, Progress), Error> {
+        self.total_in += in_pos as u64;
+        self.total_out += out_pos as u64;
+        self.last_consumed = in_pos;
+        self.last_produced = out_pos;
+        if let Error::InvalidData(e) = &error {
+            self.failed = Some(*e);
         }
+        Err(error)
+    }
+
+    /// Decode into caller-owned buffers using zlib-like flush and status
+    /// semantics. Advance `input` by [`Progress::consumed`] and `output` by
+    /// [`Progress::produced`] before calling again; use
+    /// [`decompress_with_progress`](Self::decompress_with_progress) to obtain
+    /// those counts directly.
+    ///
+    /// [`Status::StreamEnd`] is returned once the final block and any framing
+    /// trailer are consumed and verified; trailing input is left unconsumed.
+    /// Later calls return `StreamEnd` without consuming input until `reset`.
+    pub fn decompress(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        flush: InflateFlush,
+    ) -> Result<Status, Error> {
+        self.decompress_with_progress(input, output, flush)
+            .map(|(status, _)| status)
+    }
+
+    /// Same as [`decompress`](Self::decompress), also returning the per-call
+    /// [`Progress`].
+    pub fn decompress_with_progress(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        flush: InflateFlush,
+    ) -> Result<(Status, Progress), Error> {
+        if self.finished {
+            self.last_consumed = 0;
+            self.last_produced = 0;
+            return Ok((
+                Status::StreamEnd,
+                Progress {
+                    consumed: 0,
+                    produced: 0,
+                    finished: true,
+                },
+            ));
+        }
+        if let Some(e) = self.failed {
+            self.last_consumed = 0;
+            self.last_produced = 0;
+            return Err(Error::InvalidData(e));
+        }
+        let stop = match flush {
+            InflateFlush::Block => inflate::StopMode::Block,
+            InflateFlush::Trees => inflate::StopMode::Trees,
+            InflateFlush::NoFlush | InflateFlush::SyncFlush | InflateFlush::Finish => {
+                inflate::StopMode::None
+            }
+        };
+        let stage_at_entry = self.stage;
         let mut in_pos = 0usize;
         let mut out_pos = 0usize;
+        let mut reached_end = false;
         loop {
             match self.stage {
                 DecStage::Done => {
                     self.finished = true;
+                    reached_end = true;
                     break;
                 }
                 DecStage::Header => {
+                    let mut header_done = false;
                     while in_pos < input.len() {
                         self.header.push(input[in_pos]);
                         in_pos += 1;
                         match self.parse_header() {
                             Ok(Some(_)) => {
                                 self.stage = DecStage::Body;
+                                header_done = true;
                                 break;
                             }
                             Ok(None) => {
                                 if self.header.len() > (1 << 20) {
-                                    return Err(Error::InvalidData(InflateError::HeaderError));
+                                    return self.fail(
+                                        in_pos,
+                                        out_pos,
+                                        Error::InvalidData(InflateError::HeaderError),
+                                    );
                                 }
                             }
-                            Err(error) => return Err(error),
+                            Err(error) => return self.fail(in_pos, out_pos, error),
                         }
                     }
-                    if self.stage != DecStage::Body {
+                    if !header_done {
                         break;
                     }
                 }
                 DecStage::Body => {
-                    let p = self.raw.decode(&input[in_pos..], &mut output[out_pos..])?;
+                    // Never let the raw decoder prefetch input (possibly a
+                    // zlib/gzip trailer) into its bit buffer when the caller
+                    // supplied no output capacity. Header/trailer stages may
+                    // still consume framing bytes.
+                    if output.is_empty() && self.format != Format::Raw {
+                        break;
+                    }
+                    // zlib skips the Z_BLOCK/Z_TREES stop check when a call
+                    // begins at a block boundary, but not when a zlib/gzip
+                    // header in this same call just transitioned into the body.
+                    let skip_start_boundary = stage_at_entry == DecStage::Body;
+                    let p = match self.raw.decode_with_stop(
+                        &input[in_pos..],
+                        &mut output[out_pos..],
+                        stop,
+                        skip_start_boundary,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => return self.fail(in_pos, out_pos, Error::from(e)),
+                    };
                     in_pos += p.consumed;
                     out_pos += p.produced;
                     if p.produced > 0 {
                         let start = out_pos - p.produced;
                         self.update_checksum(&output[start..out_pos]);
+                    }
+                    if p.boundary != inflate::Boundary::None {
+                        break;
                     }
                     if p.finished {
                         self.stage = if self.format == Format::Raw {
@@ -720,20 +1201,44 @@ impl Decompressor {
                     if self.trailer_len < need {
                         break;
                     }
-                    self.validate_trailer()?;
+                    if let Err(error) = self.validate_trailer() {
+                        return self.fail(in_pos, out_pos, error);
+                    }
                     self.stage = DecStage::Done;
                     self.finished = true;
+                    reached_end = true;
                     break;
                 }
             }
         }
         self.total_in += in_pos as u64;
         self.total_out += out_pos as u64;
-        Ok(Progress {
-            consumed: in_pos,
-            produced: out_pos,
+        self.last_consumed = in_pos;
+        self.last_produced = out_pos;
+        let status = if reached_end {
+            Status::StreamEnd
+        } else if flush == InflateFlush::Finish || (in_pos == 0 && out_pos == 0) {
+            Status::BufError
+        } else {
+            Status::Ok
+        };
+        Ok((
+            status,
+            Progress {
+                consumed: in_pos,
+                produced: out_pos,
+                finished: reached_end,
+            },
+        ))
+    }
+
+    /// Progress from the most recent call.
+    pub fn last_progress(&self) -> Progress {
+        Progress {
+            consumed: self.last_consumed,
+            produced: self.last_produced,
             finished: self.finished,
-        })
+        }
     }
 
     /// Total input bytes consumed since construction or reset.
@@ -743,6 +1248,63 @@ impl Decompressor {
     /// Total output bytes produced since construction or reset.
     pub fn total_out(&self) -> u64 {
         self.total_out
+    }
+}
+
+/// Stateful DEFLATE decoder backed by the native decoder. This is the
+/// original simple sink-oriented wrapper around [`Inflate`]; callers that
+/// need zlib-style flush/status control should use [`Inflate`] directly.
+pub struct Decompressor {
+    inner: Inflate,
+    finished: bool,
+}
+impl Decompressor {
+    /// Initialize the decoder for a single raw, zlib or gzip stream.
+    pub fn new(format: Format) -> Self {
+        Self {
+            inner: Inflate::new(format),
+            finished: false,
+        }
+    }
+
+    /// Return the configured stream format.
+    pub fn format(&self) -> Format {
+        self.inner.format()
+    }
+
+    /// Reset state for another stream in the same format.
+    pub fn reset(&mut self) {
+        self.inner.reset();
+        self.finished = false;
+    }
+
+    /// Decode into caller-owned buffers. Inspect both counts and advance the
+    /// corresponding slices before calling again. If no progress is possible,
+    /// supply more input or output capacity. Reset after completion or errors.
+    pub fn decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
+        if self.finished {
+            return Err(Error::Finished);
+        }
+        let (status, progress) =
+            self.inner
+                .decompress_with_progress(input, output, InflateFlush::NoFlush)?;
+        if status == Status::StreamEnd {
+            self.finished = true;
+        }
+        Ok(Progress {
+            consumed: progress.consumed,
+            produced: progress.produced,
+            finished: self.finished,
+        })
+    }
+
+    /// Total input bytes consumed since construction or reset.
+    pub fn total_in(&self) -> u64 {
+        self.inner.total_in()
+    }
+    /// Total output bytes produced since construction or reset.
+    pub fn total_out(&self) -> u64 {
+        self.inner.total_out()
     }
 }
 

@@ -40,6 +40,7 @@
 //!
 pub mod deflate;
 pub mod how_it_works;
+pub mod stream;
 
 mod codec;
 #[cfg(feature = "zip")]

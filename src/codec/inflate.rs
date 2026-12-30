@@ -1661,11 +1661,39 @@ unsafe fn copy_match_fast(out_ptr: *mut u8, pos: usize, offset: usize, length: u
 }
 
 /// Progress from one incremental decode call.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
     pub consumed: usize,
     pub produced: usize,
     pub finished: bool,
+}
+
+/// Optional early-return point requested by the framing layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopMode {
+    None,
+    Block,
+    Trees,
+}
+
+/// Where a call stopped when a stop mode was requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Boundary {
+    None,
+    /// Between deflate blocks, before reading the next block header.
+    BlockEnd,
+    /// Immediately after a block header or dynamic code tables.
+    Header,
+}
+
+/// Internal progress from one raw decode call, including boundary stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawProgress {
+    pub consumed: usize,
+    pub produced: usize,
+    pub finished: bool,
+    pub boundary: Boundary,
 }
 
 struct DynState {
@@ -1683,7 +1711,9 @@ struct DynState {
 }
 
 enum IncState {
-    BlockHeader,
+    /// Positioned before a block header. `final_block` records whether the
+    /// previous block was the final block (so the next step is stream end).
+    BlockHeader { final_block: bool },
     Dynamic(Box<DynState>),
     Huffman { final_block: bool },
     HuffmanMatch { final_block: bool, offset: usize, left: usize },
@@ -1717,7 +1747,7 @@ impl IncrementalDecoder {
             bitcount: 0,
             total_in: 0,
             total_out: 0,
-            state: IncState::BlockHeader,
+            state: IncState::BlockHeader { final_block: false },
             finished: false,
             history: vec![0u8; WINDOW].into_boxed_slice(),
             hist_len: 0,
@@ -1731,12 +1761,13 @@ impl IncrementalDecoder {
         self.bitcount = 0;
         self.total_in = 0;
         self.total_out = 0;
-        self.state = IncState::BlockHeader;
+        self.state = IncState::BlockHeader { final_block: false };
         self.finished = false;
         self.hist_len = 0;
         self.hist_start = 0;
     }
 
+    #[allow(dead_code)]
     pub fn total_in(&self) -> u64 {
         self.total_in
     }
@@ -1879,17 +1910,34 @@ impl IncrementalDecoder {
         self.history[(self.hist_start + offset_from_oldest) % WINDOW]
     }
 
+    #[allow(dead_code)]
     pub fn decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
+        let p = self.decode_with_stop(input, output, StopMode::None, true)?;
+        Ok(Progress {
+            consumed: p.consumed,
+            produced: p.produced,
+            finished: p.finished,
+        })
+    }
+
+    pub(crate) fn decode_with_stop(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        stop: StopMode,
+        skip_start_boundary: bool,
+    ) -> Result<RawProgress, Error> {
         if self.finished {
             return Err(Error::Finished);
         }
         let bits_consumed_before =
             (self.total_in as usize * 8).saturating_sub(self.bitcount as usize);
-        if self.total_in == 0
+        if stop == StopMode::None
+            && self.total_in == 0
             && self.total_out == 0
             && self.hist_len == 0
             && self.bitcount == 0
-            && matches!(self.state, IncState::BlockHeader)
+            && matches!(self.state, IncState::BlockHeader { final_block: false })
             && output.len() >= (1 << 20)
             && input.len() >= 1024
         {
@@ -1901,10 +1949,11 @@ impl IncrementalDecoder {
                 self.update_history(&output[..r.produced]);
                 self.total_in = r.consumed as u64;
                 self.total_out = r.produced as u64;
-                return Ok(Progress {
+                return Ok(RawProgress {
                     consumed: r.consumed,
                     produced: r.produced,
                     finished: true,
+                    boundary: Boundary::None,
                 });
             }
         }
@@ -1913,8 +1962,17 @@ impl IncrementalDecoder {
         let hist_start_global = call_out_start.saturating_sub(hist_len_before as u64);
         let mut pos = 0usize;
         let mut produced = 0usize;
-        let mut state = std::mem::replace(&mut self.state, IncState::BlockHeader);
+        let mut state = std::mem::replace(
+            &mut self.state,
+            IncState::BlockHeader { final_block: false },
+        );
         let mut finished = false;
+        let mut boundary = Boundary::None;
+        // Mirrors zlib's "skip check": a call that starts on a block boundary
+        // consumes the next block rather than returning at that same boundary.
+        let mut skip_boundary = skip_start_boundary
+            && matches!(state, IncState::BlockHeader { .. })
+            && matches!(stop, StopMode::Block | StopMode::Trees);
 
         'run: loop {
             let mut next: Option<IncState> = None;
@@ -1923,7 +1981,16 @@ impl IncrementalDecoder {
                     finished = true;
                     break 'run;
                 }
-                IncState::BlockHeader => {
+                IncState::BlockHeader { final_block } => {
+                    let fb = *final_block;
+                    if matches!(stop, StopMode::Block | StopMode::Trees) && !skip_boundary {
+                        boundary = Boundary::BlockEnd;
+                        break 'run;
+                    }
+                    skip_boundary = false;
+                    if fb {
+                        next = Some(IncState::Finished);
+                    } else {
                     self.fill(input, &mut pos);
                     if self.bitcount < 3 {
                         break 'run;
@@ -1965,6 +2032,11 @@ impl IncrementalDecoder {
                                 }
                                 self.tables.fixed_kind = want;
                             }
+                            if stop == StopMode::Trees {
+                                state = IncState::Huffman { final_block };
+                                boundary = Boundary::Header;
+                                break 'run;
+                            }
                             next = Some(IncState::Huffman { final_block });
                         }
                         2 => {
@@ -1983,6 +2055,7 @@ impl IncrementalDecoder {
                             })));
                         }
                         _ => return Err(Error::BadData),
+                    }
                     }
                 }
                 IncState::Dynamic(d) => {
@@ -2097,6 +2170,11 @@ impl IncrementalDecoder {
                     } else {
                         self.tables.step_ready = false;
                     }
+                    if stop == StopMode::Trees {
+                        state = IncState::Huffman { final_block };
+                        boundary = Boundary::Header;
+                        break 'run;
+                    }
                     next = Some(IncState::Huffman { final_block });
                 }
                 IncState::Huffman { final_block } => {
@@ -2110,10 +2188,10 @@ impl IncrementalDecoder {
                         hist_len_before,
                     )? {
                         Some(true) => {
-                            next = Some(if final_block {
+                            next = Some(if final_block && stop == StopMode::None {
                                 IncState::Finished
                             } else {
-                                IncState::BlockHeader
+                                IncState::BlockHeader { final_block }
                             });
                             fast_eob = true;
                         }
@@ -2163,10 +2241,10 @@ impl IncrementalDecoder {
                             if entry & HUFFDEC_INVALID != 0 {
                                 return Err(Error::BadData);
                             }
-                            next = Some(if final_block {
+                            next = Some(if final_block && stop == StopMode::None {
                                 IncState::Finished
                             } else {
-                                IncState::BlockHeader
+                                IncState::BlockHeader { final_block }
                             });
                             break;
                         }
@@ -2284,17 +2362,17 @@ impl IncrementalDecoder {
                         return Err(Error::BadData);
                     }
                     let len = len as usize;
-                    next = Some(if len == 0 {
-                        if fb {
-                            IncState::Finished
-                        } else {
-                            IncState::BlockHeader
-                        }
-                    } else {
-                        IncState::Stored {
+                    if stop == StopMode::Trees {
+                        state = IncState::Stored {
                             final_block: fb,
                             left: len,
-                        }
+                        };
+                        boundary = Boundary::Header;
+                        break 'run;
+                    }
+                    next = Some(IncState::Stored {
+                        final_block: fb,
+                        left: len,
                     });
                 }
                 IncState::Stored { final_block, left } => {
@@ -2322,10 +2400,10 @@ impl IncrementalDecoder {
                     }
                     *left = rem;
                     if rem == 0 {
-                        next = Some(if fb {
+                        next = Some(if fb && stop == StopMode::None {
                             IncState::Finished
                         } else {
-                            IncState::BlockHeader
+                            IncState::BlockHeader { final_block: fb }
                         });
                     }
                 }
@@ -2371,19 +2449,21 @@ impl IncrementalDecoder {
             self.update_history(&output[..produced]);
             self.total_in = aligned_total as u64;
             self.total_out += produced as u64;
-            Ok(Progress {
+            Ok(RawProgress {
                 consumed,
                 produced,
                 finished: true,
+                boundary: Boundary::None,
             })
         } else {
             self.update_history(&output[..produced]);
             self.total_in += pos as u64;
             self.total_out += produced as u64;
-            Ok(Progress {
+            Ok(RawProgress {
                 consumed: pos,
                 produced,
                 finished: false,
+                boundary,
             })
         }
     }

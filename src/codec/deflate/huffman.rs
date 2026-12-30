@@ -813,6 +813,160 @@ fn write_tokens_small(
 }
 
 
+fn write_stored_any(data: &[u8], final_block: bool, bits: &mut Bits) {
+	debug_assert!(data.len() <= STORED_LIMIT);
+	bits.put(u16::from(final_block), 3);
+	bits.align();
+	let len = data.len() as u16;
+	let mut header = [0u8; 4];
+	header[..2].copy_from_slice(&len.to_le_bytes());
+	header[2..].copy_from_slice(&(!len).to_le_bytes());
+	bits.put_raw(&header);
+	if !data.is_empty() {
+		bits.put_raw(data);
+	}
+}
+
+fn stored_stream_cost(len: usize, mut offset: u8) -> usize {
+	let mut pos = 0usize;
+	let mut cost = 0usize;
+	loop {
+		let n = (len - pos).min(STORED_LIMIT);
+		let pad = (8 - ((usize::from(offset) + 3) & 7)) & 7;
+		cost += 3 + pad + 32 + 8 * n;
+		offset = 0;
+		pos += n;
+		if pos == len {
+			break;
+		}
+	}
+	cost
+}
+
+fn emit_stored_blocks(input: &[u8], last: bool, bits: &mut Bits) {
+	let mut pos = 0usize;
+	loop {
+		let n = (input.len() - pos).min(STORED_LIMIT);
+		let final_block = last && pos + n == input.len();
+		write_stored_any(&input[pos..pos + n], final_block, bits);
+		pos += n;
+		if pos == input.len() {
+			break;
+		}
+	}
+}
+
+pub(crate) fn emit_stored_stream(input: &[u8], last: bool, bits: &mut Bits) {
+	emit_stored_blocks(input, last, bits);
+}
+
+/// Append one streaming block (or several planned blocks) to a persistent bit writer.
+/// `tokens` and `ranges` describe `input` only; match distances may refer to earlier
+/// history. Only the final block of the group carries `last`.
+pub(crate) fn emit_stream_blocks(
+	input: &[u8],
+	tokens: &[u32],
+	ranges: &[StoredRange],
+	last: bool,
+	bits: &mut Bits,
+) {
+	if input.is_empty() || tokens.is_empty() {
+		emit_stored_blocks(input, last, bits);
+		return;
+	}
+	let mut base_blocks = Vec::new();
+	let (_, base_cost) = observed_plan(tokens, tokens.len(), &mut base_blocks);
+	let stored_cost = stored_stream_cost(input.len(), bits.offset());
+	if ranges.is_empty() {
+		if stored_cost < base_cost {
+			emit_stored_blocks(input, last, bits);
+			return;
+		}
+		let total = base_blocks.len();
+		let mut start = 0usize;
+		for (i, block) in base_blocks.iter().enumerate() {
+			let final_block = last && i + 1 == total;
+			write_block(&tokens[start..block.end], block.tree.as_ref(), final_block, bits);
+			start = block.end;
+		}
+		return;
+	}
+
+	let segments = split_segments(tokens.len(), input.len(), ranges);
+	let mut mixed_blocks: Vec<OutBlock<'_>> = Vec::new();
+	let mut mixed_bits = 0usize;
+	let mut offset = bits.offset();
+	for segment in &segments {
+		match *segment {
+			Segment::Coded { start, end } => {
+				let run = &tokens[start..end];
+				let cost;
+				if run.len() <= FIXED_RUN_TOKENS {
+					cost = fixed_cost(run);
+					mixed_bits += cost;
+					mixed_blocks.push(OutBlock::Coded { data: run, tree: None });
+				} else if run.len() <= LEAF_TOKENS {
+					let (tree, c) = plan_leaf(run);
+					cost = c;
+					mixed_bits += cost;
+					mixed_blocks.push(OutBlock::Coded { data: run, tree });
+				} else {
+					let mut blocks = Vec::new();
+					let (_, c) = observed_plan(run, run.len(), &mut blocks);
+					cost = c;
+					mixed_bits += cost;
+					let mut block_start = 0usize;
+					for block in blocks {
+						mixed_blocks.push(OutBlock::Coded {
+							data: &run[block_start..block.end],
+							tree: block.tree,
+						});
+						block_start = block.end;
+					}
+				}
+				offset = (offset + (cost % 8) as u8) & 7;
+			}
+			Segment::Raw { start, end } => {
+				let mut pos = start;
+				while pos < end {
+					let n = (end - pos).min(STORED_LIMIT);
+					let pad = (8 - ((usize::from(offset) + 3) & 7)) & 7;
+					mixed_bits += 3 + pad + 32 + 8 * n;
+					mixed_blocks.push(OutBlock::Stored { data: &input[pos..pos + n] });
+					offset = 0;
+					pos += n;
+				}
+			}
+		}
+	}
+	if stored_cost < base_cost.min(mixed_bits) {
+		emit_stored_blocks(input, last, bits);
+		return;
+	}
+	if base_cost <= mixed_bits {
+		let total = base_blocks.len();
+		let mut start = 0usize;
+		for (i, block) in base_blocks.iter().enumerate() {
+			let final_block = last && i + 1 == total;
+			write_block(&tokens[start..block.end], block.tree.as_ref(), final_block, bits);
+			start = block.end;
+		}
+		return;
+	}
+	let total = mixed_blocks.len();
+	for (i, block) in mixed_blocks.iter().enumerate() {
+		let final_block = last && i + 1 == total;
+		match block {
+			OutBlock::Coded { data, tree } => {
+				write_block(data, tree.as_ref(), final_block, bits);
+			}
+			OutBlock::Stored { data } => {
+				write_stored_any(data, final_block, bits);
+			}
+		}
+	}
+}
+
 fn lengths(freq: &[u32], max_bits: u8, lens: &mut [u8]) {
 	if !simple_lengths(freq, max_bits, lens) {
 		fast_lengths::into::<35>(freq, max_bits, lens);

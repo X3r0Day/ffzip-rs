@@ -57,6 +57,104 @@ impl Encoder {
         }
     }
 
+    /// Tokenize a new streaming block with up to 32 KiB of prior history.
+    /// Returns true when the whole new block should be emitted as stored.
+    pub(crate) fn tokenize_stream(
+        &mut self,
+        history: &[u8],
+        input: &[u8],
+        level: u32,
+        scratch: &mut Vec<u8>,
+        tokens: &mut Vec<u32>,
+        ranges: &mut Vec<StoredRange>,
+    ) -> bool {
+        tokens.clear();
+        ranges.clear();
+        if input.is_empty() {
+            return true;
+        }
+        let history_len = history.len();
+        scratch.clear();
+        scratch.reserve(history_len + input.len());
+        scratch.extend_from_slice(history);
+        scratch.extend_from_slice(input);
+        let x = &scratch[..];
+        let wide = level == 9 && input.len() >= 128 * 1024 && wide_binary(input);
+        let matcher = self.matcher.get_or_insert_with(Matcher::new);
+        matcher.reset();
+        matcher.configure(wide);
+        if history_len != 0 {
+            matcher.reindex(x, 0, history_len);
+        }
+        let mut tune = tuning(level);
+        if wide {
+            tune.depth = 24;
+            tune.nice = 32;
+            tune.lazy_depth = 4;
+        }
+        let target = input.len() / 4 + 16;
+        if tokens.capacity() < target {
+            tokens.reserve(target - tokens.capacity());
+        }
+        let mut pos = history_len;
+        let mut misses = 0u32;
+        let mut matches = 0usize;
+        let mut next_period_probe = history_len;
+        let mut unindexed_from: Option<usize> = None;
+        while pos + 4 <= x.len() {
+            if pos >= next_period_probe {
+                if let Some((period, end)) = periodic_detect(x, pos) {
+                    if unindexed_from.is_none() {
+                        unindexed_from = Some(pos);
+                    }
+                    matches += periodic_emit(
+                        x,
+                        pos,
+                        period,
+                        end,
+                        tune.max_match as usize,
+                        tokens,
+                    );
+                    misses = 0;
+                    pos = end;
+                    next_period_probe = pos;
+                    continue;
+                }
+                next_period_probe = pos + PERIOD_PROBE_INTERVAL;
+            }
+            if let Some(gap_start) = unindexed_from.take() {
+                matcher.reindex(x, gap_start, pos);
+            }
+            match step(x, &mut pos, &tune, matcher, tokens, &mut misses, &mut matches) {
+                Step::Continue => {}
+                Step::Raw(start, end) => {
+                    let token_end = tokens.len();
+                    let token_start = token_end - (end - start);
+                    ranges.push(StoredRange {
+                        token_start,
+                        token_end,
+                        start: start - history_len,
+                        end: end - history_len,
+                    });
+                    next_period_probe = pos;
+                }
+                Step::Stored => return true,
+                Step::Done => break,
+            }
+        }
+        while pos < x.len() {
+            tokens.push(x[pos] as u32);
+            pos += 1;
+        }
+        if matches == 0 {
+            return true;
+        }
+        if level == 9 && input.len() >= 16384 {
+            backward_coalesce(input, tokens, ranges);
+        }
+        false
+    }
+
     fn encode_with<M: MatchFinder>(matcher: &mut M, tokens: &mut Vec<u32>,
         input: &[u8], last: bool, level: u32) -> Vec<u8>
     {
