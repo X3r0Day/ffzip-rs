@@ -75,7 +75,9 @@ fn formats_and_levels_roundtrip() {
                     data,
                     "{size} {level:?} {format:?}"
                 );
-                assert_eq!(decompress(&encoded, format, size as u64).unwrap(), data);
+                let decoded = decompress(&encoded, format, size as u64)
+                    .unwrap_or_else(|e| panic!("decompress {size} {level:?} {format:?}: {e}"));
+                assert_eq!(decoded, data, "{size} {level:?} {format:?}");
             }
         }
     }

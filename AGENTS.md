@@ -10,12 +10,16 @@ Instructions for contributors and coding agents working on `ffzip-rs`.
 - Bounded-memory streaming compression and incremental decompression.
 - Parallel ZIP archive creation and extraction behind the default `zip` feature.
 
-Compression uses the crate's own encoder. Decompression delegates to `zlib-rs`
-directly. Do not introduce a runtime dependency on `flate2`.
+Compression and decompression use the crate's own portable Rust code. Do not
+introduce a runtime dependency on `flate2` or `zlib-rs`; `flate2` is a
+development dependency only.
 
 ## Layout
 
-- `src/deflate.rs` — public DEFLATE, zlib, and gzip API.
+- `src/deflate.rs` — public DEFLATE, zlib, and gzip API, framing, and checksums.
+- `src/codec/inflate.rs` — native portable raw DEFLATE decoder (one-shot and
+  incremental).
+- `src/codec/adler32.rs` — portable Adler-32 for zlib framing.
 - `src/codec/` — internal encoder, matcher, Huffman, and strategy code.
 - `src/handlers/` — ZIP archive worker, format, and I/O handling.
 - `src/how_it_works.rs` — architecture documentation and chunk index.

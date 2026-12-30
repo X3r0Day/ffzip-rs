@@ -28,10 +28,10 @@
   <img src="https://img.shields.io/badge/status-pre--1.0-lightgrey.svg" alt="Status: pre-1.0" />
 </p>
 
-`ffzip-rs` is a Rust library for DEFLATE compression and ZIP archives. Compression
-uses the crate's own encoder and emits raw DEFLATE (RFC 1951), zlib (RFC 1950),
-and single-member gzip (RFC 1952) streams. Decompression uses `zlib-rs` directly,
-so applications do not carry a runtime `flate2` dependency.
+`ffzip-rs` is a Rust library for DEFLATE compression and ZIP archives. Both
+compression and decompression use the crate's own portable Rust code and emit or
+read raw DEFLATE (RFC 1951), zlib (RFC 1950), and single-member gzip (RFC 1952)
+streams. Applications do not carry a runtime `flate2` or `zlib-rs` dependency.
 
 The default `zip` feature adds parallel archive creation and extraction with
 Store, DEFLATE, and ZIP64 support; disabling default features leaves a standalone
@@ -59,9 +59,10 @@ bounded, and compressed output is independent of read and write sizes.
 - **Own DEFLATE encoder.** Raw DEFLATE, zlib, and single-member gzip framing with
   integrity trailers (Adler-32 for zlib, CRC-32 and input size for gzip), and
   compression levels `0` (stored) through `9` (default `6`).
-- **No runtime `flate2` dependency.** Decoding calls `zlib-rs` directly;
-  `flate2` appears only as a development dependency for compatibility tests and
-  the legacy benchmark.
+- **Native decoder, no runtime `flate2` or `zlib-rs`.** Compression and
+  decompression are implemented in portable Rust with no architecture-specific
+  intrinsics or CPU dispatch. `flate2` and `zlib-rs` appear only as development
+  dependencies for compatibility tests and benchmarks.
 - **Reusable, bounded-memory streaming.** `Compressor` retains its matching and
   token buffers across calls; `compress_reader`, `compress_to`, `EncoderWriter`,
   `Decompressor`, and `decompress_reader` operate in 1 MiB chunks and fixed
@@ -656,8 +657,9 @@ Additional notes:
   flushes.
 - `EncoderWriter::finish()` must be called to emit the final block and trailer;
   dropping an unfinished writer does not finalize the stream.
-- `flate2` is a development dependency only, used in compatibility tests and the
-  legacy benchmark.
+- `flate2` (and its `zlib-rs` backend) is a development dependency only, used
+  in compatibility tests and the legacy benchmark; the runtime graph contains
+  neither.
 
 ## Architecture
 
@@ -700,9 +702,13 @@ and lets chunks be compressed in parallel without changing archive bytes. See
   symlinks, and validates local-header offsets and central-directory bounds before
   reading payload bytes. Output files are staged in their destination directory
   and renamed only after size and CRC checks pass.
-- **Decoder.** Decompression delegates directly to `zlib-rs` (pinned to 0.6.9).
-  `Decompressor::decode` provides incremental decoding; `decompress_reader`
-  provides bounded buffers with an explicit output limit.
+- **Decoder.** The native portable decoder lives in `src/codec/inflate.rs`. It
+  uses canonical Huffman tables with subtables, a 12-bit literal-pair step
+  table, an 8-bit literal run accelerator, a branchless 64-bit bit buffer, and
+  wide overlapping-match copies. `Decompressor::decode` wraps it with zlib/gzip
+  framing and checksums (portable SWAR Adler-32, CRC-32) for incremental
+  decoding; `decompress_reader` provides bounded buffers with an explicit output
+  limit. No `zlib-rs` or `flate2` code is used at runtime.
 
 ## Error handling
 
@@ -714,7 +720,7 @@ The `ffzip_rs::deflate::Error` enum is `#[non_exhaustive]`, implements
 | `InvalidLevel(u32)` | Level outside `0..=9` passed to `CompressionLevel::new` / `TryFrom` |
 | `ChunkTooLarge { len }` | `compress_chunk` input exceeds `CHUNK_SIZE` (1 MiB) |
 | `Io(io::Error)` | Reader or writer I/O failure; exposed through `Error::source()` |
-| `InvalidData(zlib_rs::InflateError)` | Corrupt or invalid DEFLATE, zlib, or gzip stream data |
+| `InvalidData(InflateError)` | Corrupt or invalid DEFLATE data, stream header, or checksum (`InflateError::DataError`, `HeaderError`, `ChecksumMismatch`) |
 | `Truncated` | End of input reached before the stream finished |
 | `TrailingData` | Extra bytes after the stream trailer; concatenated gzip members are rejected |
 | `OutputLimitExceeded { limit }` | Decoded output would exceed the caller's byte limit |

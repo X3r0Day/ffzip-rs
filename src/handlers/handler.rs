@@ -3,7 +3,7 @@ use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crc32fast::Hasher;
-use zlib_rs::{Inflate, InflateFlush, Status};
+use crate::codec::inflate::IncrementalDecoder;
 
 use crate::codec::Encoder;
 
@@ -614,7 +614,7 @@ fn extract_serial(
 			total += n as u64;
 		}
 	} else if method == 8 {
-		let mut z = Inflate::new(false, 15);
+		let mut decoder = IncrementalDecoder::new();
 		let mut inbuf = vec![0u8; COPY_BUF];
 		let mut outbuf = vec![0u8; COPY_BUF];
 		let mut file_off = data_off;
@@ -630,15 +630,12 @@ fn extract_serial(
 				in_len = n;
 				in_pos = 0;
 			}
-			let before_in = z.total_in();
-			let before_out = z.total_out();
-			let status = z
-				.decompress(&inbuf[in_pos..in_len], &mut outbuf, InflateFlush::NoFlush)
-				.map_err(|e| format!("inflate failed: {}", e.as_str()))?;
-			let din = (z.total_in() - before_in) as usize;
-			let dout = (z.total_out() - before_out) as usize;
-			in_pos += din;
-			if dout > 0 {
+			let progress = decoder
+				.decode(&inbuf[in_pos..in_len], &mut outbuf)
+				.map_err(|e| format!("inflate failed: {e}"))?;
+			in_pos += progress.consumed;
+			if progress.produced > 0 {
+				let dout = progress.produced;
 				if dout as u64 > uncomp_size - total {
 					return Err("inflated size mismatch".to_string());
 				}
@@ -646,19 +643,23 @@ fn extract_serial(
 				write_all(out, &outbuf[..dout])?;
 				total += dout as u64;
 			}
-			if status == Status::StreamEnd {
+			if progress.finished {
 				break;
 			}
-			if din == 0 && dout == 0 {
+			if progress.consumed == 0 && progress.produced == 0 {
 				if in_pos == in_len && left == 0 {
 					return Err("truncated deflate stream".to_string());
 				}
 				if in_pos < in_len {
 					return Err("inflate stalled".to_string());
 				}
+				if in_pos == in_len {
+					// Need more compressed data to continue.
+					continue;
+				}
 			}
 		}
-		if z.total_in() != comp_size {
+		if decoder.total_in() != comp_size {
 			return Err("trailing compressed data".to_string());
 		}
 	} else {
@@ -807,7 +808,16 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 		if get32(&ch) != 0x0201_4b50 {
 			return Err("bad central directory".to_string());
 		}
+		let made_by = get16(&ch[4..]);
+		let flags = get16(&ch[8..]);
 		let method = get16(&ch[10..]);
+		let external = get32(&ch[38..]);
+		if flags & (0x0001 | 0x0040 | 0x2000) != 0 {
+			return Err("encrypted archives are not supported".to_string());
+		}
+		if (made_by >> 8) == 3 && (external >> 16) & 0xF000 == 0xA000 {
+			return Err("refusing symlink entry".to_string());
+		}
 		let want_crc = get32(&ch[16..]);
 		let mut comp_size = get32(&ch[20..]) as u64;
 		let mut uncomp_size = get32(&ch[24..]) as u64;

@@ -8,7 +8,6 @@ below. Version numbers reflect the locked dependency set in `Cargo.lock`.
 
 | Crate | Version | License | Source |
 |---|---|---|---|
-| `zlib-rs` | 0.6.9 | Zlib | <https://github.com/trifectatechfoundation/zlib-rs> |
 | `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | <https://github.com/srijs/rust-crc32fast> |
 | `tempfile` (optional, `zip` feature) | 3.27.0 | MIT OR Apache-2.0 | <https://github.com/Stebalien/tempfile> |
 
@@ -37,6 +36,7 @@ Development dependencies are not part of the published runtime dependency graph.
 |---|---|---|---|
 | `flate2` | 1.1.11 | MIT OR Apache-2.0 | <https://github.com/rust-lang/flate2-rs> |
 | `tempfile` | 3.27.0 | MIT OR Apache-2.0 | <https://github.com/Stebalien/tempfile> |
+| `zlib-rs` (via `flate2`'s `zlib-rs` feature) | 0.6.9 | Zlib | <https://github.com/trifectatechfoundation/zlib-rs> |
 
 The full text of each license is available in the corresponding crate's
 repository and in the crate package published on crates.io.

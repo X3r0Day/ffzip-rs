@@ -37,3 +37,31 @@ fn compresses_and_extracts_directories() {
 	assert_eq!(fs::read(base.join("sub/b.txt")).unwrap(), b"beta");
 	assert!(base.join("empty").is_dir());
 }
+
+fn central_directory_offset(bytes: &[u8]) -> usize {
+	bytes.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap()
+}
+
+#[test]
+fn extract_rejects_encrypted_and_symlink_entries() {
+	let tmp = tempfile::tempdir().unwrap();
+	let archive = tmp.path().join("entry.zip");
+	let out = tmp.path().join("out");
+	let input = tmp.path().join("file.txt");
+	fs::write(&input, b"content").unwrap();
+	ffzip_rs::compress(&archive, &[input.as_path()], 1, 6).unwrap();
+	let original = fs::read(&archive).unwrap();
+	let cd = central_directory_offset(&original);
+
+	let mut encrypted = original.clone();
+	encrypted[cd + 8] |= 1;
+	fs::write(&archive, &encrypted).unwrap();
+	assert!(ffzip_rs::extract(&archive, &out, 1).is_err());
+
+	let mut symlink = original;
+	symlink[cd + 5] = 3; // Unix version made by
+	symlink[cd + 40] = 0xFF; // S_IFLNK in the upper mode word
+	symlink[cd + 41] = 0xA1;
+	fs::write(&archive, &symlink).unwrap();
+	assert!(ffzip_rs::extract(&archive, &out, 1).is_err());
+}

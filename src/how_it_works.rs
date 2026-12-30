@@ -97,11 +97,11 @@
 //! # Buffers, queues, and extraction
 //!
 //! The worker pool uses bounded synchronous channels for work and results.
-//! Workers pull jobs through a shared receiver, create their encoder or direct
-//! zlib-rs inflater on first use, and return their input buffer to a free list
-//! so buffer allocation stays bounded by the in-flight window (worker count
-//! plus two). A reorder buffer holds out-of-order results until the writer asks
-//! for the next index.
+//! Workers pull jobs through a shared receiver, create their encoder or native
+//! inflater on first use, and return their input buffer to a free list so
+//! buffer allocation stays bounded by the in-flight window (worker count plus
+//! two). A reorder buffer holds out-of-order results until the writer asks for
+//! the next index.
 //!
 //! Extraction first validates the central directory and end-of-archive records,
 //! including the ZIP64 locator and record when present. Entry names are checked

@@ -1,5 +1,7 @@
+pub(crate) mod adler32;
 mod deflate;
 mod encoder;
+pub(crate) mod inflate;
 mod matching;
 mod strategies;
 

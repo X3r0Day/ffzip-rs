@@ -7,8 +7,8 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 
+use crate::codec::inflate::{self, IncrementalDecoder};
 use crate::codec::{Encoder, stored_blocks};
-use zlib_rs::{Inflate, InflateError, InflateFlush, Status};
 
 /// Maximum input size for one independently encoded DEFLATE chunk.
 pub const CHUNK_SIZE: usize = 1 << 20;
@@ -68,6 +68,37 @@ pub enum Format {
     Gzip,
 }
 
+/// Malformed compressed data or invalid stream framing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InflateError {
+    /// Corrupt or invalid DEFLATE data.
+    DataError,
+    /// Invalid zlib or gzip header or trailer.
+    HeaderError,
+    /// zlib Adler-32 or gzip CRC-32/size mismatch.
+    ChecksumMismatch,
+}
+
+impl InflateError {
+    /// Short description of the failure.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DataError => "invalid deflate data",
+            Self::HeaderError => "invalid stream header",
+            Self::ChecksumMismatch => "checksum mismatch",
+        }
+    }
+}
+
+impl fmt::Display for InflateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::error::Error for InflateError {}
+
 /// Errors returned by the direct compression and decompression API.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -115,6 +146,18 @@ impl std::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(value: io::Error) -> Self {
         Self::Io(value)
+    }
+}
+
+impl From<inflate::Error> for Error {
+    fn from(value: inflate::Error) -> Self {
+        match value {
+            inflate::Error::BadData => Self::InvalidData(InflateError::DataError),
+            inflate::Error::Truncated => Self::Truncated,
+            inflate::Error::TrailingData => Self::TrailingData,
+            inflate::Error::Finished => Self::Finished,
+            inflate::Error::OutputTooSmall => Self::InvalidData(InflateError::DataError),
+        }
     }
 }
 
@@ -323,7 +366,7 @@ impl Frame {
     fn update(&mut self, data: &[u8]) {
         match self {
             Self::Raw => {}
-            Self::Zlib(adler) => *adler = zlib_rs::adler32::adler32(*adler, data),
+            Self::Zlib(adler) => *adler = crate::codec::adler32::adler32(*adler, data),
             Self::Gzip { crc, size } => {
                 crc.update(data);
                 *size = size.wrapping_add(data.len() as u32);
@@ -438,35 +481,174 @@ pub struct Progress {
     pub finished: bool,
 }
 
-/// Stateful DEFLATE decoder using zlib-rs directly. Accepts ordinary DEFLATE
-/// streams, including streams with match history across arbitrary block boundaries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecStage {
+    Header,
+    Body,
+    Trailer,
+    Done,
+}
+
+/// Stateful DEFLATE decoder backed by the native decoder. Accepts ordinary
+/// DEFLATE, zlib and gzip streams, including match history across arbitrary
+/// block boundaries.
 pub struct Decompressor {
-    inner: Inflate,
     format: Format,
+    raw: IncrementalDecoder,
+    stage: DecStage,
+    header: Vec<u8>,
+    adler: u32,
+    crc: crc32fast::Hasher,
+    size: u32,
+    trailer: [u8; 8],
+    trailer_len: usize,
+    total_in: u64,
+    total_out: u64,
     finished: bool,
 }
 impl Decompressor {
     /// Initialize the decoder for a single raw, zlib or gzip stream.
     pub fn new(format: Format) -> Self {
-        let inner = match format {
-            Format::Raw => Inflate::new(false, 15),
-            Format::Zlib => Inflate::new(true, 15),
-            Format::Gzip => Inflate::new(true, 31),
-        };
         Self {
-            inner,
             format,
+            raw: IncrementalDecoder::new(),
+            stage: if format == Format::Raw {
+                DecStage::Body
+            } else {
+                DecStage::Header
+            },
+            header: Vec::with_capacity(16),
+            adler: 1,
+            crc: crc32fast::Hasher::new(),
+            size: 0,
+            trailer: [0; 8],
+            trailer_len: 0,
+            total_in: 0,
+            total_out: 0,
             finished: false,
         }
     }
 
     /// Reset state for another stream in the same format.
     pub fn reset(&mut self) {
+        self.raw.reset();
+        self.stage = if self.format == Format::Raw {
+            DecStage::Body
+        } else {
+            DecStage::Header
+        };
+        self.header.clear();
+        self.adler = 1;
+        self.crc = crc32fast::Hasher::new();
+        self.size = 0;
+        self.trailer = [0; 8];
+        self.trailer_len = 0;
+        self.total_in = 0;
+        self.total_out = 0;
         self.finished = false;
+    }
+
+    fn update_checksum(&mut self, data: &[u8]) {
         match self.format {
-            Format::Raw => self.inner.reset(false),
-            Format::Zlib => self.inner.reset(true),
-            Format::Gzip => self.inner = Inflate::new(true, 31),
+            Format::Raw => {}
+            Format::Zlib => self.adler = crate::codec::adler32::adler32(self.adler, data),
+            Format::Gzip => {
+                self.crc.update(data);
+                self.size = self.size.wrapping_add(data.len() as u32);
+            }
+        }
+    }
+
+    fn validate_trailer(&self) -> Result<(), Error> {
+        match self.format {
+            Format::Raw => Ok(()),
+            Format::Zlib => {
+                let want = u32::from_be_bytes(self.trailer[..4].try_into().unwrap());
+                if want == self.adler {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidData(InflateError::ChecksumMismatch))
+                }
+            }
+            Format::Gzip => {
+                let want_crc = u32::from_le_bytes(self.trailer[..4].try_into().unwrap());
+                let want_size = u32::from_le_bytes(self.trailer[4..8].try_into().unwrap());
+                if want_crc == self.crc.clone().finalize() && want_size == self.size {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidData(InflateError::ChecksumMismatch))
+                }
+            }
+        }
+    }
+
+    fn parse_header(&self) -> Result<Option<usize>, Error> {
+        let buf = &self.header;
+        match self.format {
+            Format::Raw => Ok(Some(0)),
+            Format::Zlib => {
+                if buf.len() < 2 {
+                    return Ok(None);
+                }
+                let cmf = buf[0];
+                let flg = buf[1];
+                if (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0
+                    || cmf & 0x0F != 8
+                    || cmf >> 4 > 7
+                    || flg & 0x20 != 0
+                {
+                    return Err(Error::InvalidData(InflateError::HeaderError));
+                }
+                Ok(Some(2))
+            }
+            Format::Gzip => {
+                if buf.len() < 10 {
+                    return Ok(None);
+                }
+                if buf[0] != 0x1F || buf[1] != 0x8B || buf[2] != 8 || buf[3] & 0xE0 != 0 {
+                    return Err(Error::InvalidData(InflateError::HeaderError));
+                }
+                let flags = buf[3];
+                let mut idx = 10usize;
+                if flags & 0x04 != 0 {
+                    if buf.len() < idx + 2 {
+                        return Ok(None);
+                    }
+                    let xlen = u16::from_le_bytes([buf[idx], buf[idx + 1]]) as usize;
+                    idx += 2;
+                    if buf.len() < idx + xlen {
+                        return Ok(None);
+                    }
+                    idx += xlen;
+                }
+                if flags & 0x08 != 0 {
+                    match buf[idx..].iter().position(|&b| b == 0) {
+                        Some(pos) => idx += pos + 1,
+                        None => return Ok(None),
+                    }
+                }
+                if flags & 0x10 != 0 {
+                    match buf[idx..].iter().position(|&b| b == 0) {
+                        Some(pos) => idx += pos + 1,
+                        None => return Ok(None),
+                    }
+                }
+                if flags & 0x02 != 0 {
+                    if buf.len() < idx + 2 {
+                        return Ok(None);
+                    }
+                    let want = u16::from_le_bytes([buf[idx], buf[idx + 1]]);
+                    let got = (crc32fast::hash(&buf[..idx]) & 0xFFFF) as u16;
+                    if want != got {
+                        return Err(Error::InvalidData(InflateError::HeaderError));
+                    }
+                    idx += 2;
+                }
+                if idx != buf.len() {
+                    return Err(Error::InvalidData(InflateError::HeaderError));
+                }
+                Ok(Some(idx))
+            }
         }
     }
 
@@ -477,27 +659,90 @@ impl Decompressor {
         if self.finished {
             return Err(Error::Finished);
         }
-        let before_in = self.inner.total_in();
-        let before_out = self.inner.total_out();
-        let status = self
-            .inner
-            .decompress(input, output, InflateFlush::NoFlush)
-            .map_err(Error::InvalidData)?;
-        self.finished = status == Status::StreamEnd;
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        loop {
+            match self.stage {
+                DecStage::Done => {
+                    self.finished = true;
+                    break;
+                }
+                DecStage::Header => {
+                    while in_pos < input.len() {
+                        self.header.push(input[in_pos]);
+                        in_pos += 1;
+                        match self.parse_header() {
+                            Ok(Some(_)) => {
+                                self.stage = DecStage::Body;
+                                break;
+                            }
+                            Ok(None) => {
+                                if self.header.len() > (1 << 20) {
+                                    return Err(Error::InvalidData(InflateError::HeaderError));
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if self.stage != DecStage::Body {
+                        break;
+                    }
+                }
+                DecStage::Body => {
+                    let p = self.raw.decode(&input[in_pos..], &mut output[out_pos..])?;
+                    in_pos += p.consumed;
+                    out_pos += p.produced;
+                    if p.produced > 0 {
+                        let start = out_pos - p.produced;
+                        self.update_checksum(&output[start..out_pos]);
+                    }
+                    if p.finished {
+                        self.stage = if self.format == Format::Raw {
+                            DecStage::Done
+                        } else {
+                            DecStage::Trailer
+                        };
+                    } else {
+                        break;
+                    }
+                }
+                DecStage::Trailer => {
+                    let need = match self.format {
+                        Format::Zlib => 4,
+                        Format::Gzip => 8,
+                        Format::Raw => 0,
+                    };
+                    while self.trailer_len < need && in_pos < input.len() {
+                        self.trailer[self.trailer_len] = input[in_pos];
+                        self.trailer_len += 1;
+                        in_pos += 1;
+                    }
+                    if self.trailer_len < need {
+                        break;
+                    }
+                    self.validate_trailer()?;
+                    self.stage = DecStage::Done;
+                    self.finished = true;
+                    break;
+                }
+            }
+        }
+        self.total_in += in_pos as u64;
+        self.total_out += out_pos as u64;
         Ok(Progress {
-            consumed: (self.inner.total_in() - before_in) as usize,
-            produced: (self.inner.total_out() - before_out) as usize,
+            consumed: in_pos,
+            produced: out_pos,
             finished: self.finished,
         })
     }
 
     /// Total input bytes consumed since construction or reset.
     pub fn total_in(&self) -> u64 {
-        self.inner.total_in()
+        self.total_in
     }
     /// Total output bytes produced since construction or reset.
     pub fn total_out(&self) -> u64 {
-        self.inner.total_out()
+        self.total_out
     }
 }
 
@@ -505,7 +750,8 @@ impl Decompressor {
 /// limit. Rejects truncated streams and trailing data; concatenated gzip
 /// members are not accepted by this convenience function.
 pub fn decompress(input: &[u8], format: Format, max_output: u64) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
+    let initial = max_output.min(64 << 20) as usize;
+    let mut out = Vec::with_capacity(initial);
     decompress_reader(input, &mut out, format, max_output)?;
     Ok(out)
 }
@@ -571,28 +817,6 @@ fn read_retry(input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
             result => return result,
         }
     }
-}
-
-// Used by the archive worker to retain the original allocation-free inflate
-// behavior, directly through zlib-rs rather than through flate2.
-#[cfg(feature = "zip")]
-pub(crate) fn inflate_vec(
-    inflate: &mut Inflate,
-    input: &[u8],
-    output: &mut Vec<u8>,
-) -> Result<Status, InflateError> {
-    let before = inflate.total_out();
-    let status =
-        inflate.decompress_uninit(input, output.spare_capacity_mut(), InflateFlush::NoFlush)?;
-    let produced = (inflate.total_out() - before) as usize;
-    let old_len = output.len();
-    assert!(produced <= output.capacity() - old_len);
-    // SAFETY: zlib-rs reports bytes written into the exclusive spare-capacity
-    // slice via total_out. The preceding assertion establishes its bounds.
-    unsafe {
-        output.set_len(old_len + produced);
-    }
-    Ok(status)
 }
 
 #[cfg(test)]

@@ -2,8 +2,9 @@
 //!
 //! The [deflate] module provides reusable compressors, bounded reader/writer
 //! interfaces, and incremental decompression. It emits raw DEFLATE, zlib, and
-//! gzip streams. Compression uses FFZIP's own encoder; decoding uses zlib-rs
-//! directly. No flate2 dependency is required by downstream crates.
+//! gzip streams. Both compression and decompression use FFZIP's own native,
+//! portable Rust code; no flate2 or zlib-rs runtime dependency is required by
+//! downstream crates.
 //!
 //! The default ZIP feature provides archive creation and extraction. Large
 //! members use independent 1 MiB chunks; small files are compressed in batches.

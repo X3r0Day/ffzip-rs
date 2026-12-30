@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Native, portable raw DEFLATE decoder with a literal-pair step table, an
+  8-bit literal accelerator, fast incremental decoding, and a 32 KiB history
+  window.
+- Portable SWAR Adler-32 implementation for zlib framing.
+- `InflateError` type for malformed compressed data and stream framing errors.
+
+### Changed
+
+- Decompression no longer uses `zlib-rs`; both compression and decompression
+  are implemented in this crate. `zlib-rs` is removed from the runtime
+  dependency graph (it remains a transitive dev dependency of `flate2`).
+- `decompress()` and `decompress_reader()` are substantially faster and
+  allocation overhead is reduced.
+- ZIP extraction now rejects entries with the encrypted flag set and Unix
+  symlink mode entries.
+
+### Removed
+
+- Runtime dependency on `zlib-rs`.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

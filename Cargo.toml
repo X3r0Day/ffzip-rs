@@ -13,7 +13,6 @@ default = ["zip"]
 zip = ["dep:tempfile"]
 
 [dependencies]
-zlib-rs = { version = "=0.6.9", default-features = false, features = ["std"] }
 crc32fast = "=1.5.6"
 tempfile = { version = "=3.27.0", optional = true }
 

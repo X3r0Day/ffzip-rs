@@ -3,9 +3,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use zlib_rs::{Inflate, Status};
-
 use crate::codec::Encoder;
+use crate::codec::inflate::IncrementalDecoder;
 use super::common::SLOT_BUF;
 
 pub(crate) struct Job {
@@ -130,7 +129,7 @@ fn worker_loop(rx: Arc<Mutex<Receiver<Work>>>, tx: SyncSender<Finished>, level: 
 			Ok(Work::Stop) | Err(_) => break,
 		};
 		let result = if job.inflate {
-			inflate_job(decomp.get_or_insert_with(|| Inflate::new(false, 15)), &job)
+			inflate_job(decomp.get_or_insert_with(IncrementalDecoder::new), &job)
 		} else {
 			deflate_job(encoder.get_or_insert_with(Encoder::new), level, &job)
 		};
@@ -146,37 +145,34 @@ fn deflate_job(encoder: &mut Encoder, level: u32, job: &Job) -> JobResult {
 	JobResult { idx: job.idx, output, crc, err: None }
 }
 
-fn inflate_job(decomp: &mut Inflate, job: &Job) -> JobResult {
-	decomp.reset(false);
-	let mut out = Vec::with_capacity(SLOT_BUF);
+fn inflate_job(decomp: &mut IncrementalDecoder, job: &Job) -> JobResult {
+	decomp.reset();
+	let mut outlen = 0usize;
+	let mut out = vec![0u8; SLOT_BUF];
 	let mut in_pos = 0usize;
 	let mut stream_end = false;
 	loop {
-		let before_in = decomp.total_in() as usize;
-		let before_out = decomp.total_out() as usize;
-		let status = match crate::deflate::inflate_vec(decomp, &job.input[in_pos..], &mut out)
-		{
-			Ok(s) => s,
+		let progress = match decomp.decode(&job.input[in_pos..], &mut out[outlen..]) {
+			Ok(progress) => progress,
 			Err(e) => {
 				return JobResult {
 					idx: job.idx,
 					output: Vec::new(),
 					crc: 0,
-					err: Some(format!("inflate failed: {}", e.as_str())),
+					err: Some(format!("inflate failed: {e}")),
 				}
 			}
 		};
-		let din = decomp.total_in() as usize - before_in;
-		let dout = decomp.total_out() as usize - before_out;
-		in_pos += din;
-		if status == Status::StreamEnd {
+		in_pos += progress.consumed;
+		outlen += progress.produced;
+		if progress.finished {
 			stream_end = true;
 			break;
 		}
 		if in_pos == job.input.len() {
 			break;
 		}
-		if out.len() == out.capacity() {
+		if outlen == out.len() {
 			return JobResult {
 				idx: job.idx,
 				output: Vec::new(),
@@ -184,7 +180,7 @@ fn inflate_job(decomp: &mut Inflate, job: &Job) -> JobResult {
 				err: Some("inflate buffer full".to_string()),
 			};
 		}
-		if din == 0 && dout == 0 {
+		if progress.consumed == 0 && progress.produced == 0 {
 			return JobResult {
 				idx: job.idx,
 				output: Vec::new(),
@@ -193,6 +189,7 @@ fn inflate_job(decomp: &mut Inflate, job: &Job) -> JobResult {
 			};
 		}
 	}
+	out.truncate(outlen);
 	let crc = crc32fast::hash(&out);
 	let err = if job.last {
 		if !stream_end {
