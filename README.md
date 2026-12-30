@@ -108,7 +108,7 @@ Or add it directly to `Cargo.toml`:
 
 ```toml
 [dependencies]
-ffzip-rs = "0.2.1"
+ffzip-rs = "0.2.5"
 ```
 
 The crate requires a stable Rust toolchain with edition 2024 support (Rust 1.85
@@ -117,7 +117,7 @@ when benchmarking or distributing a consumer application.
 
 For raw DEFLATE, zlib, and gzip without ZIP archive handling, disable default
 features (`cargo add ffzip-rs --no-default-features` or
-`ffzip-rs = { version = "0.2.1", default-features = false }`).
+`ffzip-rs = { version = "0.2.5", default-features = false }`).
 
 The API reference is published on [docs.rs](https://docs.rs/ffzip-rs), with the
 module-level guides and examples in the crate documentation. You can also depend
