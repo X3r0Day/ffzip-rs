@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/X3r0Day/ffzip-rs/releases">
-    <img src="https://img.shields.io/badge/version-0.1.0-blue.svg" alt="Version 0.1.0" />
+    <img src="https://img.shields.io/badge/version-0.2.0-blue.svg" alt="Version 0.2.0" />
   </a>
   <a href="https://github.com/X3r0Day/ffzip-rs/actions/workflows/ci.yml">
     <img src="https://github.com/X3r0Day/ffzip-rs/actions/workflows/ci.yml/badge.svg" alt="Tests" />
