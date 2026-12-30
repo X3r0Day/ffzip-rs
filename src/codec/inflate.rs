@@ -6,7 +6,6 @@
 //! and no CPU dispatch.
 
 #![allow(unsafe_op_in_unsafe_fn)]
-#![allow(dead_code)]
 
 use std::fmt;
 
@@ -447,11 +446,15 @@ pub struct Tables {
     step_bits: [u8; STEP_SIZE],
     steps: [u32; STEP_SIZE],
     lit_hi: [u16; 256],
-    lit8: [u16; 256],
+    lit8: [u32; 512],
     litlen_mask: usize,
     use_fast8: bool,
     step_ready: bool,
     step_copy: usize,
+    cached_off_lens: [u8; NUM_OFFSET_SYMS],
+    cached_off_n: usize,
+    cached_off_valid: bool,
+    fixed_kind: u8,
 }
 
 impl Tables {
@@ -463,11 +466,15 @@ impl Tables {
             step_bits: [STEP_OTHER; STEP_SIZE],
             steps: [0; STEP_SIZE],
             lit_hi: [0; 256],
-            lit8: [0x100; 256],
+            lit8: [0x1_0000; 512],
             litlen_mask: (1 << LITLEN_TABLEBITS) - 1,
             use_fast8: false,
             step_ready: false,
             step_copy: COPY_SHORT,
+            cached_off_lens: [0; NUM_OFFSET_SYMS],
+            cached_off_n: 0,
+            cached_off_valid: false,
+            fixed_kind: 0,
         }
     }
 
@@ -487,13 +494,37 @@ impl Tables {
     }
 
     fn build_offset(&mut self, lens: &[u8]) -> Result<(), ()> {
+        if self.cached_off_valid
+            && self.cached_off_n == lens.len()
+            && self.cached_off_lens[..lens.len()] == *lens
+        {
+            return Ok(());
+        }
         build_decode_table(
             &mut self.offset,
             lens,
             OFFSET_TABLEBITS,
             &OFFSET_RESULTS,
             Some(30),
-        )
+        )?;
+        self.cached_off_lens[..lens.len()].copy_from_slice(lens);
+        self.cached_off_n = lens.len();
+        self.cached_off_valid = true;
+        Ok(())
+    }
+
+    #[inline]
+    fn build_lit8(&mut self) {
+        let mut t = [0x1_0000u32; 512];
+        for i in 0..256 {
+            let e = self.litlen[i];
+            if e & HUFFDEC_LITERAL != 0 && (e & 0xFF) == 8 {
+                let sym = ((e >> 8) & 0xFF) as u32;
+                t[i] = sym;
+                t[256 + i] = sym << 8;
+            }
+        }
+        self.lit8 = t;
     }
 
     fn choose_copy(litlen_lens: &[u8]) -> usize {
@@ -570,7 +601,6 @@ impl Tables {
         self.step_bits = [0; STEP_SIZE];
         self.steps = [0; STEP_SIZE];
         self.lit_hi = [0; 256];
-        self.lit8 = [0x100; 256];
         self.step_bits[0] = STEP_OTHER;
         self.step_ready = true;
 
@@ -603,9 +633,6 @@ impl Tables {
                 let codeword_usize = codeword as usize;
                 match sym {
                     0..=255 => {
-                        if total == 8 {
-                            self.lit8[codeword_usize] = sym as u16;
-                        }
                         if total != 8 || !fast8 {
                             let word = (1u32 << 8)
                                 | (1u32 << 16)
@@ -842,30 +869,6 @@ impl BitState {
     }
 }
 
-pub struct Decoder {
-    tables: Box<Tables>,
-}
-
-impl Decoder {
-    pub fn new() -> Self {
-        Self {
-            tables: Box::new(Tables::new()),
-        }
-    }
-
-    pub fn tables(&self) -> &Tables {
-        &self.tables
-    }
-
-    pub fn decompress_raw(
-        &mut self,
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<DecodeResult, Error> {
-        decompress_raw_with_tables(&mut self.tables, input, output)
-    }
-}
-
 fn decompress_raw_with_tables(
     t: &mut Tables,
     input: &[u8],
@@ -919,22 +922,21 @@ fn decompress_raw_with_tables(
                 1 => {
                     let input_left = input.len().saturating_sub(bits.in_pos);
                     let out_left = output.len().saturating_sub(out_pos);
-                    let lit8_count = STATIC_LITLEN_LENS
-                        .iter()
-                        .take(256)
-                        .filter(|&&l| l == 8)
-                        .count();
                     let use_steps =
                         input_left >= 256 && out_left >= 256 && step_worth(&STATIC_LITLEN_LENS);
-                    t.use_fast8 = use_steps && lit8_count >= 192;
-                    t.build_litlen(&STATIC_LITLEN_LENS, if use_steps { 8 } else { 11 })
-                        .map_err(|_| Error::BadData)?;
-                    t.build_offset(&STATIC_OFFSET_LENS)
-                        .map_err(|_| Error::BadData)?;
-                    if use_steps {
-                        t.build_steps(&STATIC_LITLEN_LENS, &STATIC_OFFSET_LENS);
-                    } else {
-                        t.step_ready = false;
+                    let want = if use_steps { 1 } else { 2 };
+                    if t.fixed_kind != want {
+                        t.use_fast8 = false;
+                        t.build_litlen(&STATIC_LITLEN_LENS, if use_steps { 8 } else { 11 })
+                            .map_err(|_| Error::BadData)?;
+                        t.build_offset(&STATIC_OFFSET_LENS)
+                            .map_err(|_| Error::BadData)?;
+                        if use_steps {
+                            t.build_steps(&STATIC_LITLEN_LENS, &STATIC_OFFSET_LENS);
+                        } else {
+                            t.step_ready = false;
+                        }
+                        t.fixed_kind = want;
                     }
                 }
                 2 => {
@@ -1004,14 +1006,21 @@ fn decompress_raw_with_tables(
                     let offset_lens = &offset_lens[..hdist];
                     let input_left = input.len().saturating_sub(bits.in_pos);
                     let out_left = output.len().saturating_sub(out_pos);
+                    t.fixed_kind = 0;
                     let lit8_count = litlen_lens.iter().take(256).filter(|&&l| l == 8).count();
-                    let use_steps =
-                        input_left >= 256 && out_left >= 256 && step_worth(litlen_lens);
-                    t.use_fast8 = use_steps && lit8_count >= 192;
-                    t.build_litlen(litlen_lens, if use_steps { 8 } else { 11 })
+                    let use_fast8 = lit8_count >= 192;
+                    let use_steps = !use_fast8
+                        && input_left >= 256
+                        && out_left >= 256
+                        && step_worth(litlen_lens);
+                    t.use_fast8 = use_fast8;
+                    t.build_litlen(litlen_lens, if use_fast8 { 9 } else if use_steps { 8 } else { 11 })
                         .map_err(|_| Error::BadData)?;
                     t.build_offset(offset_lens).map_err(|_| Error::BadData)?;
-                    if use_steps {
+                    if use_fast8 {
+                        t.build_lit8();
+                        t.step_ready = false;
+                    } else if use_steps {
                         t.build_steps(litlen_lens, offset_lens);
                     } else {
                         t.step_ready = false;
@@ -1024,13 +1033,7 @@ fn decompress_raw_with_tables(
             if input.len().saturating_sub(bits.in_pos) >= IN_MARGIN
                 && output.len().saturating_sub(out_pos) >= OUT_MARGIN
             {
-                let exit = unsafe {
-                    if t.step_ready {
-                        fast_dispatch(input, output, &mut bits, &mut out_pos, t)
-                    } else {
-                        fast_symbol_loop(input, output, &mut bits, &mut out_pos, t)
-                    }
-                };
+                let exit = unsafe { fast_dispatch(input, output, &mut bits, &mut out_pos, t) };
                 let bc = bits.bitcnt;
                 bits.buf &= mask64(bc);
                 match exit {
@@ -1115,12 +1118,6 @@ fn decompress_raw_with_tables(
             consumed,
             produced: out_pos,
         })
-}
-
-impl Default for Decoder {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 fn copy_match_slow(output: &mut [u8], dst: usize, offset: usize, length: usize) {
@@ -1241,7 +1238,7 @@ unsafe fn fast_symbol_loop(
             if offset_val == 0 || offset_val > op {
                 break 'outer FastExit::BadData;
             }
-            copy_match_fast(out_ptr, op, offset_val, length);
+            copy_match_dispatch(out_ptr, op, offset_val, length);
             op += length;
             continue 'outer;
         }
@@ -1359,7 +1356,7 @@ unsafe fn fast_loop_no_fast8<const COPY: usize>(
                     if offset_val == 0 || offset_val > op {
                         break 'outer FastExit::BadData;
                     }
-                    copy_match_fast(out_base, op, offset_val, length);
+                    copy_match_dispatch(out_base, op, offset_val, length);
                     op_ptr = op_ptr.add(length);
                     continue 'outer;
                 }
@@ -1396,7 +1393,7 @@ unsafe fn fast_loop_no_fast8<const COPY: usize>(
                 if offset_val == 0 || offset_val > op {
                     break 'outer FastExit::BadData;
                 }
-                copy_match_fast(out_base, op, offset_val, length);
+                copy_match_dispatch(out_base, op, offset_val, length);
                 op_ptr = op_ptr.add(length);
                 continue 'outer;
             }
@@ -1424,11 +1421,8 @@ unsafe fn fast_loop_no_fast8<const COPY: usize>(
     exit
 }
 
-/// Step loop for blocks with many 8-bit literal codes: decodes runs of two
-/// 8-bit literals directly from a 256-entry table, falling back to the step
-/// table for other symbols.
 #[inline(always)]
-unsafe fn fast_loop_fast8<const COPY: usize>(
+unsafe fn fast_loop_fast8(
     input: &[u8],
     output: &mut [u8],
     bits: &mut BitState,
@@ -1443,174 +1437,100 @@ unsafe fn fast_loop_fast8<const COPY: usize>(
     let out_base = output.as_mut_ptr();
     let out_limit = out_base.add(output.len() - OUT_MARGIN);
     let mut op_ptr = out_base.add(*out_pos);
-    let bits_ptr = tables.step_bits.as_ptr();
-    let steps_ptr = tables.steps.as_ptr();
-    let lit_hi_ptr = tables.lit_hi.as_ptr();
     let lit8_ptr = tables.lit8.as_ptr();
     let litlen_ptr = tables.litlen.as_ptr();
     let offset_ptr = tables.offset.as_ptr();
     let litlen_mask = tables.litlen_mask;
-
-    macro_rules! refill {
-        () => {{
-            let word = (ip as *const u64).read_unaligned();
-            bb |= word << ((!used) & 63);
-            ip = ip.add(((used >> 3) & 7) as usize);
-            used &= 7;
-        }};
-    }
-    macro_rules! decode_offset {
-        () => {{
-            let mut oe = *offset_ptr.add((bb as usize) & 0xFF);
-            if oe & HUFFDEC_SUBTABLE_POINTER != 0 {
-                let primary = (oe & 0xFF) as u32;
-                bb >>= primary;
-                used = used.wrapping_add(primary);
-                let sub_bits = (oe >> 8) & 0x3F;
-                let sub_idx =
-                    (oe >> 16) as usize + ((bb as usize) & ((1usize << sub_bits) - 1));
-                oe = *offset_ptr.add(sub_idx);
-            }
-            let osaved = bb;
-            let ototal = oe & 0xFF;
-            bb >>= ototal;
-            used = used.wrapping_add(ototal);
-            ((oe >> 16) as usize)
-                + (((osaved & small_mask(ototal)) >> ((oe >> 8) & 0xF)) as usize)
-        }};
-    }
-    let exit = 'outer: loop {
-        if (ip > in_limit) | (op_ptr > out_limit) {
-            break 'outer FastExit::Margin;
+    macro_rules! refill { () => {{
+        let word = (ip as *const u64).read_unaligned();
+        bb |= word << ((!used) & 63);
+        ip = ip.add(((used >> 3) & 7) as usize);
+        used &= 7;
+    }}; }
+    macro_rules! decode_offset { () => {{
+        let mut oe = *offset_ptr.add((bb as usize) & 0xFF);
+        if oe & HUFFDEC_SUBTABLE_POINTER != 0 {
+            let primary = (oe & 0xFF) as u32;
+            bb >>= primary; used = used.wrapping_add(primary);
+            let sub_bits = (oe >> 8) & 0x3F;
+            let sub_idx = (oe >> 16) as usize + ((bb as usize) & ((1usize << sub_bits) - 1));
+            oe = *offset_ptr.add(sub_idx);
         }
+        let osaved = bb;
+        let ototal = oe & 0xFF;
+        bb >>= ototal; used = used.wrapping_add(ototal);
+        ((oe >> 16) as usize) + (((osaved & small_mask(ototal)) >> ((oe >> 8) & 0xF)) as usize)
+    }}; }
+    let exit = 'outer: loop {
+        if (ip > in_limit) | (op_ptr > out_limit) { break 'outer FastExit::Margin; }
         refill!();
         let mut units = 0u32;
-        let mut fallback = false;
+        let mut single = false;
+        let mut need_event = false;
         while units < 3 {
-            let low = bb as usize;
-            let e1 = *lit8_ptr.add(low & 0xFF);
-            if e1 >= 0x100 {
-                fallback = true;
-                break;
-            }
-            let e2 = *lit8_ptr.add((low >> 8) & 0xFF);
-            if e2 < 0x100 {
-                (op_ptr as *mut u16).write_unaligned((e1 | (e2 << 8)) as u16);
+            let low2 = bb as usize;
+            let v0 = *lit8_ptr.add(low2 & 0xFF);
+            let v1 = *lit8_ptr.add(256 + ((low2 >> 8) & 0xFF));
+            let pair = v0 | v1;
+            if pair < 0x1_0000 {
+                (op_ptr as *mut u16).write_unaligned(pair as u16);
                 op_ptr = op_ptr.add(2);
                 bb >>= 16;
                 used = used.wrapping_add(16);
-            } else {
-                *op_ptr = e1 as u8;
+                units += 1;
+                continue;
+            }
+            if v0 < 0x1_0000 {
+                *op_ptr = v0 as u8;
                 op_ptr = op_ptr.add(1);
                 bb >>= 8;
                 used = used.wrapping_add(8);
+                single = true;
             }
-            units += 1;
+            need_event = true;
+            break;
         }
-        if !fallback {
-            continue 'outer;
-        }
-        let idx = (bb as usize) & STEP_MASK;
-        let marker = *bits_ptr.add(idx);
-        if marker < STEP_MATCH_MARK {
-            let nbits = marker as u32;
-            let step = *steps_ptr.add(idx);
-            let shift = step >> 24;
-            let sec_idx = ((bb >> shift) as usize) & 0xFF;
-            bb >>= nbits;
-            used = used.wrapping_add(nbits);
-            let outlen = ((step >> 16) & 0xFF) as usize;
-            let lit1 = (step & 0xFF) as u16;
-            let hi = *lit_hi_ptr.add(sec_idx);
-            (op_ptr as *mut u16).write_unaligned(lit1 | hi);
-            op_ptr = op_ptr.add(outlen);
-            continue 'outer;
-        }
-        refill!();
-        let op = op_ptr.offset_from(out_base) as usize;
-        if marker < STEP_LENGTH_ONLY {
-            let nbits = (marker - STEP_MATCH_MARK + 1) as u32;
-            let step = *steps_ptr.add(idx);
-            let saved = bb;
-            bb >>= nbits;
-            used = used.wrapping_add(nbits);
-            let shift = (step >> 24) & 0x3F;
-            let extra = ((saved & small_mask(nbits)) >> shift) as usize;
-            let offset_val = (step & 0xFFFF) as usize + extra;
-            if offset_val == 0 || offset_val > op {
-                break 'outer FastExit::BadData;
+        if !need_event {
+            let v6 = *lit8_ptr.add((bb as usize) & 0xFF);
+            if v6 < 0x1_0000 {
+                *op_ptr = v6 as u8;
+                op_ptr = op_ptr.add(1);
+                bb >>= 8;
+                used = used.wrapping_add(8);
+                continue 'outer;
             }
-            let src_ptr = out_base.add(op - offset_val);
-            let dst_ptr = op_ptr;
-            let c0 = (src_ptr as *const u128).read_unaligned();
-            (dst_ptr as *mut u128).write_unaligned(c0);
-            if COPY > 16 {
-                let c1 = (src_ptr.add(16) as *const u128).read_unaligned();
-                (dst_ptr.add(16) as *mut u128).write_unaligned(c1);
-            }
-            if COPY > 32 {
-                let c2 = (src_ptr.add(32) as *const u128).read_unaligned();
-                let c3 = (src_ptr.add(48) as *const u128).read_unaligned();
-                (dst_ptr.add(32) as *mut u128).write_unaligned(c2);
-                (dst_ptr.add(48) as *mut u128).write_unaligned(c3);
-            }
-            op_ptr = op_ptr.add((step >> 16) as u8 as usize);
-            continue 'outer;
-        }
-        if marker < STEP_OTHER {
-            let step = *steps_ptr.add(idx);
-            let consumed = (marker - STEP_LENGTH_ONLY) as u32;
-            let saved = bb;
-            bb >>= consumed;
-            used = used.wrapping_add(consumed);
-            let shift = (step >> 24) & 0x3F;
-            let length = (step & 0xFFFF) as usize
-                + (((saved & small_mask(consumed)) >> shift) as usize);
-            let offset_val = decode_offset!();
-            if offset_val == 0 || offset_val > op {
-                break 'outer FastExit::BadData;
-            }
-            copy_match_fast(out_base, op, offset_val, length);
-            op_ptr = op_ptr.add(length);
-            continue 'outer;
+            refill!();
+        } else if units > 0 || single {
+            refill!();
         }
         let mut entry = *litlen_ptr.add((bb as usize) & litlen_mask);
         if entry & (HUFFDEC_LITERAL | HUFFDEC_SUBTABLE_POINTER) == HUFFDEC_SUBTABLE_POINTER {
             let primary = (entry & 0xFF) as u32;
-            bb >>= primary;
-            used = used.wrapping_add(primary);
+            bb >>= primary; used = used.wrapping_add(primary);
             let sub_bits = (entry >> 8) & 0x3F;
             let sub_idx = (entry >> 16) as usize + ((bb as usize) & ((1usize << sub_bits) - 1));
             entry = *litlen_ptr.add(sub_idx);
         }
         let saved = bb;
         let total = entry & 0xFF;
-        bb >>= total;
-        used = used.wrapping_add(total);
+        bb >>= total; used = used.wrapping_add(total);
         if entry & HUFFDEC_LITERAL != 0 {
-            *op_ptr = (entry >> 8) as u8;
-            op_ptr = op_ptr.add(1);
-            continue 'outer;
+            *op_ptr = (entry >> 8) as u8; op_ptr = op_ptr.add(1); continue 'outer;
         }
         if entry & HUFFDEC_EXCEPTIONAL != 0 {
-            if entry & HUFFDEC_INVALID != 0 {
-                break 'outer FastExit::BadData;
-            }
+            if entry & HUFFDEC_INVALID != 0 { break 'outer FastExit::BadData; }
             break 'outer FastExit::EndOfBlock;
         }
-        let length = ((entry >> 16) as usize)
-            + (((saved & small_mask(total)) >> ((entry >> 8) & 0xF)) as usize);
+        let length = ((entry >> 16) as usize) + (((saved & small_mask(total)) >> ((entry >> 8) & 0xF)) as usize);
         let offset_val = decode_offset!();
-        if offset_val == 0 || offset_val > op {
-            break 'outer FastExit::BadData;
-        }
-        copy_match_fast(out_base, op, offset_val, length);
+        let op = op_ptr.offset_from(out_base) as usize;
+        if offset_val == 0 || offset_val > op { break 'outer FastExit::BadData; }
+        copy_match_dispatch(out_base, op, offset_val, length);
         op_ptr = op_ptr.add(length);
         continue 'outer;
     };
     bits.in_pos = ip.offset_from(in_base) as usize;
-    bits.buf = bb;
-    bits.bitcnt = (!used) & 63;
+    bits.buf = bb; bits.bitcnt = (!used) & 63;
     *out_pos = op_ptr.offset_from(out_base) as usize;
     exit
 }
@@ -1622,23 +1542,45 @@ unsafe fn fast_dispatch(
     out_pos: &mut usize,
     tables: &Tables,
 ) -> FastExit {
+    if tables.use_fast8 {
+        return fast_loop_fast8(input, output, bits, out_pos, tables);
+    }
+    if !tables.step_ready {
+        return fast_symbol_loop(input, output, bits, out_pos, tables);
+    }
     if tables.step_copy == 32 {
-        if tables.use_fast8 {
-            fast_loop_fast8::<32>(input, output, bits, out_pos, tables)
-        } else {
-            fast_loop_no_fast8::<32>(input, output, bits, out_pos, tables)
-        }
+        fast_loop_no_fast8::<32>(input, output, bits, out_pos, tables)
     } else if tables.step_copy == 64 {
-        if tables.use_fast8 {
-            fast_loop_fast8::<64>(input, output, bits, out_pos, tables)
-        } else {
-            fast_loop_no_fast8::<64>(input, output, bits, out_pos, tables)
-        }
-    } else if tables.use_fast8 {
-        fast_loop_fast8::<16>(input, output, bits, out_pos, tables)
+        fast_loop_no_fast8::<64>(input, output, bits, out_pos, tables)
     } else {
         fast_loop_no_fast8::<16>(input, output, bits, out_pos, tables)
     }
+}
+
+#[inline(always)]
+unsafe fn copy_match_258(out_ptr: *mut u8, pos: usize, offset: usize) {
+    let s = out_ptr.add(pos - offset);
+    let d = out_ptr.add(pos);
+    macro_rules! copy64 {
+        ($off:expr) => {{
+            let a = (s.add($off) as *const u128).read_unaligned();
+            let b = (s.add($off + 16) as *const u128).read_unaligned();
+            let c = (s.add($off + 32) as *const u128).read_unaligned();
+            let e = (s.add($off + 48) as *const u128).read_unaligned();
+            (d.add($off) as *mut u128).write_unaligned(a);
+            (d.add($off + 16) as *mut u128).write_unaligned(b);
+            (d.add($off + 32) as *mut u128).write_unaligned(c);
+            (d.add($off + 48) as *mut u128).write_unaligned(e);
+        }};
+    }
+    copy64!(0); copy64!(64); copy64!(128); copy64!(192);
+    let x = (s.add(256) as *const u16).read_unaligned();
+    (d.add(256) as *mut u16).write_unaligned(x);
+}
+#[inline(always)]
+unsafe fn copy_match_dispatch(out_ptr: *mut u8, pos: usize, offset: usize, length: usize) {
+    if length == 258 && offset >= 258 { copy_match_258(out_ptr, pos, offset); }
+    else { copy_match_fast(out_ptr, pos, offset, length); }
 }
 
 #[inline(never)]
@@ -1799,10 +1741,6 @@ impl IncrementalDecoder {
         self.total_in
     }
 
-    pub fn total_out(&self) -> u64 {
-        self.total_out
-    }
-
     fn fast_huffman_try(
         &mut self,
         input: &[u8],
@@ -1818,20 +1756,27 @@ impl IncrementalDecoder {
         {
             return Ok(None);
         }
-        let total_avail = hist_len_before + *produced;
-        let hlen = total_avail.min(WINDOW);
-        // Reserve the fast loops' wild-copy overrun margin after the logical
-        // output cap, then stop the fast loop MAX_MATCH_LEN early so no match
-        // can cross the caller's output boundary.
-        let need = WINDOW + cap + OUT_MARGIN;
-        if self.scratch.len() < need {
-            self.scratch.resize(need, 0);
-        }
-        let prefix_start = WINDOW - hlen;
+        let input_rest = &input[*pos..];
+        let mut fb = BitState {
+            in_pos: 0,
+            buf: self.bitbuf,
+            bitcnt: self.bitcount,
+            pad_bits: 0,
+        };
+        let exit;
         if *produced >= WINDOW {
-            self.scratch[prefix_start..WINDOW]
-                .copy_from_slice(&output[*produced - WINDOW..*produced]);
+            let mut opos = *produced;
+            exit = unsafe { fast_dispatch(input_rest, output, &mut fb, &mut opos, &self.tables) };
+            *produced = opos;
         } else {
+            let stage_cap = cap.min(WINDOW - *produced + 2048);
+            let total_avail = hist_len_before + *produced;
+            let hlen = total_avail.min(WINDOW);
+            let need = WINDOW + stage_cap + OUT_MARGIN;
+            if self.scratch.len() < need {
+                self.scratch.resize(need, 0);
+            }
+            let prefix_start = WINDOW - hlen;
             let need_hist = hlen - *produced;
             if need_hist > 0 {
                 let off = self.hist_len - need_hist;
@@ -1844,34 +1789,31 @@ impl IncrementalDecoder {
                         .copy_from_slice(&self.history[..need_hist - first]);
                 }
             }
-            self.scratch[prefix_start + need_hist..WINDOW]
-                .copy_from_slice(&output[..*produced]);
-        }
-        let mut fb = BitState {
-            in_pos: 0,
-            buf: self.bitbuf,
-            bitcnt: self.bitcount,
-            pad_bits: 0,
-        };
-        let input_rest = &input[*pos..];
-        let mut opos = hlen;
-        let out_slice_end = WINDOW + cap + OUT_MARGIN - MAX_MATCH_LEN;
-        let exit = {
-            let out_slice = &mut self.scratch[prefix_start..out_slice_end];
-            unsafe {
-                if self.tables.step_ready {
-                    fast_dispatch(input_rest, out_slice, &mut fb, &mut opos, &self.tables)
-                } else {
-                    fast_symbol_loop(input_rest, out_slice, &mut fb, &mut opos, &self.tables)
-                }
+            if *produced > 0 {
+                self.scratch[prefix_start + need_hist..WINDOW]
+                    .copy_from_slice(&output[..*produced]);
             }
-        };
-        let new_bytes = opos - hlen;
-        debug_assert!(new_bytes <= cap);
-        if new_bytes > 0 {
-            output[*produced..*produced + new_bytes]
-                .copy_from_slice(&self.scratch[WINDOW..WINDOW + new_bytes]);
-            *produced += new_bytes;
+            let mut opos = hlen;
+            let out_slice_end = WINDOW + stage_cap + OUT_MARGIN - MAX_MATCH_LEN;
+            let mut ex = {
+                let out_slice = &mut self.scratch[prefix_start..out_slice_end];
+                unsafe { fast_dispatch(input_rest, out_slice, &mut fb, &mut opos, &self.tables) }
+            };
+            let new_bytes = opos - hlen;
+            debug_assert!(new_bytes <= stage_cap);
+            if new_bytes > 0 {
+                output[*produced..*produced + new_bytes]
+                    .copy_from_slice(&self.scratch[WINDOW..WINDOW + new_bytes]);
+                *produced += new_bytes;
+            }
+            if matches!(ex, FastExit::Margin) && *produced >= WINDOW {
+                let mut opos = *produced;
+                ex = unsafe {
+                    fast_dispatch(input_rest, output, &mut fb, &mut opos, &self.tables)
+                };
+                *produced = opos;
+            }
+            exit = ex;
         }
         *pos += fb.in_pos;
         self.bitbuf = fb.buf & mask64(fb.bitcnt);
@@ -2003,22 +1945,25 @@ impl IncrementalDecoder {
                         }
                         1 => {
                             let use_steps = step_worth(&STATIC_LITLEN_LENS);
-                            let lit8_count = STATIC_LITLEN_LENS
-                                .iter()
-                                .take(256)
-                                .filter(|&&l| l == 8)
-                                .count();
-                            self.tables.use_fast8 = use_steps && lit8_count >= 192;
-                            self.tables
-                                .build_litlen(&STATIC_LITLEN_LENS, if use_steps { 8 } else { 11 })
-                                .map_err(|_| Error::BadData)?;
-                            self.tables
-                                .build_offset(&STATIC_OFFSET_LENS)
-                                .map_err(|_| Error::BadData)?;
-                            if use_steps {
-                                self.tables.build_steps(&STATIC_LITLEN_LENS, &STATIC_OFFSET_LENS);
-                            } else {
-                                self.tables.step_ready = false;
+                            let want = if use_steps { 1 } else { 2 };
+                            if self.tables.fixed_kind != want {
+                                self.tables.use_fast8 = false;
+                                self.tables
+                                    .build_litlen(
+                                        &STATIC_LITLEN_LENS,
+                                        if use_steps { 8 } else { 11 },
+                                    )
+                                    .map_err(|_| Error::BadData)?;
+                                self.tables
+                                    .build_offset(&STATIC_OFFSET_LENS)
+                                    .map_err(|_| Error::BadData)?;
+                                if use_steps {
+                                    self.tables
+                                        .build_steps(&STATIC_LITLEN_LENS, &STATIC_OFFSET_LENS);
+                                } else {
+                                    self.tables.step_ready = false;
+                                }
+                                self.tables.fixed_kind = want;
                             }
                             next = Some(IncState::Huffman { final_block });
                         }
@@ -2128,17 +2073,25 @@ impl IncrementalDecoder {
                     let hlit = d.hlit;
                     let hdist = d.hdist;
                     let final_block = d.final_block;
-                    let use_steps = step_worth(&d.lens[..hlit]);
+                    self.tables.fixed_kind = 0;
                     let lit8_count =
                         d.lens[..hlit].iter().take(256).filter(|&&l| l == 8).count();
-                    self.tables.use_fast8 = use_steps && lit8_count >= 192;
+                    let use_fast8 = lit8_count >= 192;
+                    let use_steps = !use_fast8 && step_worth(&d.lens[..hlit]);
+                    self.tables.use_fast8 = use_fast8;
                     self.tables
-                        .build_litlen(&d.lens[..hlit], if use_steps { 8 } else { 11 })
+                        .build_litlen(
+                            &d.lens[..hlit],
+                            if use_fast8 { 9 } else if use_steps { 8 } else { 11 },
+                        )
                         .map_err(|_| Error::BadData)?;
                     self.tables
                         .build_offset(&d.lens[hlit..hlit + hdist])
                         .map_err(|_| Error::BadData)?;
-                    if use_steps {
+                    if use_fast8 {
+                        self.tables.build_lit8();
+                        self.tables.step_ready = false;
+                    } else if use_steps {
                         self.tables
                             .build_steps(&d.lens[..hlit], &d.lens[hlit..hlit + hdist]);
                     } else {
@@ -2440,17 +2393,4 @@ impl Default for IncrementalDecoder {
     fn default() -> Self {
         Self::new()
     }
-}
-
-
-/// Convenience one-shot decode allocating the output buffer from `max_output`.
-pub fn decompress_raw_vec(input: &[u8], max_output: usize) -> Result<Vec<u8>, Error> {
-    let mut out = vec![0u8; max_output];
-    let mut dec = Decoder::new();
-    let r = dec.decompress_raw(input, &mut out)?;
-    if r.consumed != input.len() {
-        return Err(Error::TrailingData);
-    }
-    out.truncate(r.produced);
-    Ok(out)
 }
